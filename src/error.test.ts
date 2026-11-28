@@ -24,3 +24,31 @@ describe("ErrorUnprocessableEventHandler", () => {
     expect(err.error).toBe(inner);
   });
 });
+
+describe("instanceof across copies of the package", () => {
+  it("recognizes errors from another copy of the module, as with the ESM and CommonJS builds", async () => {
+    // A query string makes the bundler load a second, separate instance of the module
+    const other = (await import(
+      // @ts-expect-error a module id with a query string has no types
+      "./error.js?copy"
+    )) as typeof import("./error.js");
+    expect(other.ErrorUnprocessableEventHandler).not.toBe(
+      ErrorUnprocessableEventHandler,
+    );
+    expect(
+      new other.ErrorUnprocessableEventHandler(new Error("x")),
+    ).toBeInstanceOf(ErrorUnprocessableEventHandler);
+    expect(new other.TxOBError("x")).toBeInstanceOf(TxOBError);
+    expect(new other.TxOBError("x")).not.toBeInstanceOf(
+      ErrorUnprocessableEventHandler,
+    );
+    expect(new Error("x")).not.toBeInstanceOf(TxOBError);
+  });
+
+  it("keeps the default instanceof for subclasses", () => {
+    class RateLimited extends TxOBError {}
+    expect(new RateLimited("x")).toBeInstanceOf(TxOBError);
+    expect(new RateLimited("x")).toBeInstanceOf(RateLimited);
+    expect(new TxOBError("x")).not.toBeInstanceOf(RateLimited);
+  });
+});
