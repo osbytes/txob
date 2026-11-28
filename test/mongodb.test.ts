@@ -46,6 +46,11 @@ describe.skipIf(!url)("mongodb", () => {
             fanned_out_at: e.fanned_out_at,
           }),
         ),
+      deleteEvent: async (id) => {
+        await database
+          .collection<{ _id: string }>("txob_events")
+          .deleteOne({ _id: id });
+      },
       createWakeupEmitter: () => createMongoWakeupEmitter(opts),
       teardown: async () => {
         await database.dropDatabase();

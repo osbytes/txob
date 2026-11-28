@@ -60,6 +60,11 @@ describe.skipIf(!connectionString)("postgres", () => {
           listenClientConfig: { connectionString },
           channel,
         }),
+      deleteEvent: async (id) => {
+        await pool.query(`DELETE FROM ${tablePrefix}events WHERE id = $1`, [
+          id,
+        ]);
+      },
       teardown: async () => {
         await pool.query(
           `DROP TABLE ${tablePrefix}deliveries, ${tablePrefix}events, ${tablePrefix}rate_limit_claims; DROP FUNCTION ${tablePrefix}notify`,

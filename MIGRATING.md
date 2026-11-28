@@ -5,6 +5,11 @@
 - **Defaults and transforms run at delivery**, once per delivery. Make them deterministic: compute IDs and timestamps before publishing instead of in `.default()` or `.transform()`.
 - **The memory store keeps event data as JSON**, like the Postgres, Redis and DynamoDB stores, so tests catch the cases above.
 - **Custom stores:** optionally implement `roundTripData(data)` to return event data as the store will read it back. Without it, `publish` validates data as given, as before.
+- **`defer` functions decide for themselves.** A handler's `defer` function is now called for events published with `defer` too, and a non-null result overrides the publisher's `defer_until`. Returning `null` or `undefined` keeps `defer_until`, as before. Static `defer` values are still overridden by `publish`. If you have a `defer` function that always returns a value and want publish-time defers to win, return `null` when `event.defer_until` is set.
+- **A `perKey` key of `undefined` means no key**, like `null` (it used to block the event).
+- **Fan-out errors are capped.** A `priority`, `perKey` key or `defer` function that throws or returns an invalid value keeps the event unfanned, as before, but only for the failing handler's `retry.maxAttempts` fan-out attempts. Then that delivery is created dead, with the error in `last_error`, and the event's other handlers run. `onDeliveryDead` isn't called for it.
+- **Deliveries whose event was deleted** are marked dead (`last_error` "event '...' not found") on MongoDB, Redis and DynamoDB instead of crashing the processor (MongoDB) or being claimed again forever (Redis, DynamoDB). On Postgres the foreign key already deletes them with the event.
+- **Custom stores:** `TxOBNewDelivery` gains an optional `error`. When `completeFanout` gets a delivery with `error`, create it dead with that `last_error`, and never claim it. A claimed delivery whose event no longer exists should be marked dead in the store (with `eventMissingError(eventId)` as its error) rather than returned; if a store does return one without its `event`, the processor marks it dead. The contract in `test/contract.ts` covers both.
 
 # Migrating from 0.5 to 0.6
 

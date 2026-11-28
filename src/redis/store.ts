@@ -194,6 +194,7 @@ export const createRedisStore = <TClient extends RedisClientLike>(
           d.priority,
           nullable(d.concurrency_key),
           d.run_after?.getTime() ?? "",
+          d.error ? JSON.stringify(d.error) : "",
         ]),
       ]);
     },
@@ -220,6 +221,7 @@ export const createRedisStore = <TClient extends RedisClientLike>(
             optional(s.rateLimit?.max),
             optional(s.rateLimit?.durationMs),
           ]),
+          new Date().toISOString(),
         ],
       );
       return rows.map(([, deliveryFlat, eventFlat]) => {
