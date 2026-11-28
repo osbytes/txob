@@ -1,3 +1,11 @@
+# Migrating from 0.6 to 0.7
+
+- **Event data is stored as published.** 0.6 stored the schema's _output_ and parsed it again at delivery, which applied transforms twice and dead-lettered events whose output isn't valid input (e.g. `z.string().transform(Number)`). 0.7 stores the data you pass to `publish` (the schema's _input_) and parses it once per delivery; `priority`, `perKey` and `defer` functions now get the parsed output too, as their types always said. Events already stored by 0.6 keep the output and are parsed exactly as 0.6 parsed them, so they deliver as before. If you read `txob_events.data` directly (SQL, dashboards), new rows hold the input shape.
+- **`publish` rejects data the store can't round-trip.** It validates the data in the form the store hands back (JSON for Postgres, Redis, DynamoDB and the memory store; BSON for MongoDB). A `Date` under `z.date()` used to be dead-lettered on its first delivery on Postgres, Redis and DynamoDB; now `publish` throws `TxOBValidationError`. Use `z.coerce.date()` (or another schema that accepts an ISO string) for dates.
+- **Defaults and transforms run at delivery**, once per delivery. Make them deterministic: compute IDs and timestamps before publishing instead of in `.default()` or `.transform()`.
+- **The memory store keeps event data as JSON**, like the Postgres, Redis and DynamoDB stores, so tests catch the cases above.
+- **Custom stores:** optionally implement `roundTripData(data)` to return event data as the store will read it back. Without it, `publish` validates data as given, as before.
+
 # Migrating from 0.5 to 0.6
 
 0.6 adds deferred delivery (`defer` on handler definitions and `publish`). Events gain a `defer_until` timestamp, and new deliveries carry a `run_after`.
