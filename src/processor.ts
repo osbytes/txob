@@ -44,6 +44,7 @@ import {
 import type {
   Logger,
   TxOBDelivery,
+  TxOBEvent,
   TxOBEventFromSchemas,
   TxOBEventSchemaMap,
   TxOBSerializedError,
@@ -482,9 +483,35 @@ export class EventProcessor<
     let firstDue: Date | null = null;
     for (const event of events) {
       try {
+        // Priority, key and defer functions get the schema's output, like handlers do. If the
+        // data doesn't pass the schema, the deliveries get default settings and are marked
+        // dead when claimed, without running the handler.
+        let parsed: TxOBEvent | undefined;
+        try {
+          parsed = {
+            ...event,
+            data: await validateEventData(
+              event.type,
+              this.eventSchemas[event.type],
+              event.data,
+            ),
+          };
+        } catch (error) {
+          if (!(error instanceof TxOBValidationError)) throw error;
+        }
         const eventDeliveries = (this.handlers.get(event.type) ?? []).map(
           (handler): TxOBNewDelivery => {
-            const priority = handler.priority(event);
+            if (parsed === undefined) {
+              return {
+                event_id: event.id,
+                event_type: event.type,
+                handler: handler.name,
+                priority: 0,
+                concurrency_key: null,
+                run_after: event.defer_until,
+              };
+            }
+            const priority = handler.priority(parsed);
             if (
               !Number.isInteger(priority) ||
               Math.abs(priority) > maxPriority
@@ -493,7 +520,7 @@ export class EventProcessor<
                 `${event.type}.${handler.name}: priority must be a 32-bit integer, got ${priority}`,
               );
             }
-            const key = handler.perKey ? handler.perKey.key(event) : null;
+            const key = handler.perKey ? handler.perKey.key(parsed) : null;
             if (key !== null && typeof key !== "string") {
               throw new Error(
                 `${event.type}.${handler.name}: concurrency key must be a string or null, got ${typeof key}`,
@@ -504,7 +531,7 @@ export class EventProcessor<
               event.defer_until ??
               resolveDefer(
                 normalizeDefer(
-                  handler.defer(event),
+                  handler.defer(parsed),
                   `${event.type}.${handler.name}.defer`,
                 ),
                 event,
@@ -690,7 +717,9 @@ export class EventProcessor<
         );
       }
 
-      // Re-validate so handlers receive the schema's output type (e.g. coerced dates)
+      // The stored data is the schema's input, as published, so parsing it gives handlers the
+      // output with transforms applied once. (Events stored by 0.6.0 hold the output; those
+      // parse the same way they did then.)
       const schema = this.eventSchemas[delivery.event_type];
       try {
         event = {

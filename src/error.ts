@@ -52,11 +52,16 @@ export class TxOBValidationError extends Error {
   constructor(
     eventType: string,
     issues: ReadonlyArray<StandardSchemaV1.Issue>,
+    opts: {
+      /** The data passes the schema as given, but not in the form the store keeps it in. */
+      stored?: boolean;
+    } = {},
   ) {
+    const messages = issues.map((issue) => issue.message).join("; ");
     super(
-      `invalid data for event type '${eventType}': ${issues
-        .map((issue) => issue.message)
-        .join("; ")}`,
+      opts.stored
+        ? `invalid data for event type '${eventType}' as stored: ${messages}. The data passes the schema as given but not once the store has serialized it (e.g. a Date read back from JSON is a string); use a schema that also accepts the stored form, such as z.coerce.date()`
+        : `invalid data for event type '${eventType}': ${messages}`,
     );
     this.name = "TxOBValidationError";
     this.issues = issues;

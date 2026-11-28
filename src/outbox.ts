@@ -6,6 +6,7 @@ import type { TxOBStore } from "./store.js";
 import type {
   TxOBDefer,
   TxOBEvent,
+  TxOBEventData,
   TxOBEventSchemaMap,
   TxOBEventTypeOf,
   TxOBSchemaInput,
@@ -59,8 +60,39 @@ export const validateEventData = async <TSchema extends StandardSchemaV1>(
 };
 
 /**
+ * Validates data in the form the store will hand it back to the processor, so data that only
+ * fails once stored is rejected at publish rather than dead-lettered at delivery.
+ */
+const validateStoredEventData = async <TSchema extends StandardSchemaV1>(
+  eventType: string,
+  schema: TSchema,
+  data: unknown,
+  stored: unknown,
+): Promise<StandardSchemaV1.InferOutput<TSchema>> => {
+  try {
+    return await validateEventData(eventType, schema, stored);
+  } catch (error) {
+    if (stored !== data && error instanceof TxOBValidationError) {
+      let asGiven = schema["~standard"].validate(data);
+      if (asGiven instanceof Promise) asGiven = await asGiven;
+      if (!asGiven.issues) {
+        throw new TxOBValidationError(eventType, error.issues, {
+          stored: true,
+        });
+      }
+    }
+    throw error;
+  }
+};
+
+/**
  * Creates a typed outbox writer. `publish` validates the event data against its schema and
  * inserts the event using the caller's transaction so it commits atomically with business data.
+ *
+ * The data is stored as given (the schema's input) and parsed again at delivery, so handlers
+ * get the schema's output and transforms run once per delivery. It is validated in the form the
+ * store keeps it in: data that doesn't survive storage (e.g. a `Date` under `z.date()` in a JSON
+ * store) is rejected here.
  *
  * @example
  * ```typescript
@@ -76,7 +108,7 @@ export const createOutbox = <
   TTx,
 >(opts: {
   eventSchemas: TEventSchemas;
-  store: Pick<TxOBStore<TTx>, "insertEvent">;
+  store: Pick<TxOBStore<TTx>, "insertEvent" | "roundTripData">;
 }): TxOBOutbox<TEventSchemas, TTx> => {
   const { eventSchemas, store } = opts;
 
@@ -91,15 +123,19 @@ export const createOutbox = <
       throw new Error(`unknown event type '${type}'`);
     }
     const created_at = new Date();
+    const stored = store.roundTripData ? store.roundTripData(data) : data;
     const event: TxOBEvent<
       typeof type,
       TxOBSchemaOutput<TEventSchemas[typeof type]>
     > = {
       id: publishOpts?.id ?? randomUUID(),
       type,
-      data: (await validateEventData(type, schema, data)) as TxOBSchemaOutput<
-        TEventSchemas[typeof type]
-      >,
+      data: (await validateStoredEventData(
+        type,
+        schema,
+        data,
+        stored,
+      )) as TxOBSchemaOutput<TEventSchemas[typeof type]>,
       correlation_id: publishOpts?.correlation_id ?? null,
       created_at,
       defer_until: resolveDefer(
@@ -107,7 +143,10 @@ export const createOutbox = <
         { created_at },
       ),
     };
-    await store.insertEvent(tx, event);
+    // The input is stored, not the output: the processor parses it again at delivery, and
+    // parsing an output can fail (a transform's output needn't be valid input) or apply a
+    // transform twice
+    await store.insertEvent(tx, { ...event, data: stored as TxOBEventData });
     return event;
   };
 

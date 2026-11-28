@@ -133,6 +133,11 @@ try {
 
 `publish` validates the data against the event's schema (throwing `TxOBValidationError` on failure) and inserts it using the connection you pass, so it commits or rolls back with your data.
 
+**How event data is stored.** The event keeps the data you published (the schema's _input_). The processor parses it with the schema again before calling `priority`, `perKey` and `defer` functions and handlers, so they all get the schema's _output_, with transforms applied once. Two consequences:
+
+- **The data must survive the store's serialization.** Postgres, Redis, DynamoDB and the memory store keep event data as JSON, so a `Date` comes back as an ISO string, and `z.date()` would reject it at delivery. `publish` checks the data the way the store will hand it back and throws `TxOBValidationError` right away if the schema won't accept that form. For dates, use a schema that accepts strings too, such as `z.coerce.date()`. MongoDB keeps `Date`s as they are, but stores `undefined` as `null`.
+- **Defaults and transforms run again at delivery.** Keep them deterministic: generate IDs and timestamps before you publish rather than in `.default()` or `.transform()`, or each delivery sees a different value.
+
 Options: `id` (default: a random UUID), `correlation_id`, and `defer` to hold every delivery of the event back, overriding the handlers' own `defer` (see [Deferred delivery](#deferred-delivery)).
 
 **4. Process them:**
@@ -312,7 +317,7 @@ processor.getConfig(); // effective settings per handler, after overrides
 | `new ErrorUnprocessableEventHandler(error)`            | dead immediately; retrying won't help                          |
 | `signal.reason` after `timeoutMs` (`TxOBTimeoutError`) | retry                                                          |
 
-Events whose stored data no longer passes their schema are marked dead without running the handler.
+Events whose stored data no longer passes their schema (for example, after a schema change) are marked dead without running the handler.
 
 ### Dead deliveries
 
@@ -624,7 +629,7 @@ await client.send(
 
 ## Testing
 
-`txob/memory` provides an in-process store with the same semantics, so you can run your real handler map in unit tests without a database:
+`txob/memory` provides an in-process store with the same semantics, so you can run your real handler map in unit tests without a database. Like the Postgres, Redis and DynamoDB stores, it keeps event data as JSON, so a schema that can't read its stored data back fails in your tests too:
 
 ```typescript
 import { createMemoryStore } from "txob/memory";
@@ -653,6 +658,8 @@ A store implements `TxOBStore<TTx>`, where `TTx` is whatever handle your writes 
 1. **An atomic write with business data**, for `insertEvent`. Without this you don't have an outbox.
 2. **Compare-and-set**, for lease-fenced `completeDelivery`, `failDelivery`, `extendLeases` and `releaseDeliveries`.
 3. **An ordered query on due time**, for `claimEventsForFanout` and `claimDeliveries`. `completeFanout` must honor each new delivery's `run_after`, and `insertEvent` must persist `event.defer_until` and hand it back on later reads.
+
+If the store serializes event data (as JSON, say), implement `roundTripData` to return data the way the store will read it back, e.g. `(data) => JSON.parse(JSON.stringify(data))`. `publish` validates that form, so data the store can't keep fails at publish instead of at delivery.
 
 The behavioral contract every store must satisfy lives in this repo at [`test/contract.ts`](./test/contract.ts) (it is not part of the npm package); copy it and run `runStoreContract(name, setup)` against your store. [`src/memory/store.ts`](./src/memory/store.ts) is a compact reference implementation.
 
