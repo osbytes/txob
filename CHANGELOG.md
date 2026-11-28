@@ -1,5 +1,22 @@
 # txob
 
+## 0.7.0
+
+### Minor Changes
+
+- [#97](https://github.com/osbytes/txob/pull/97) [`767b90d`](https://github.com/osbytes/txob/commit/767b90d48ae620bc1b794007178145bc2440195f) Thanks [@dillonstreator](https://github.com/dillonstreator)! - Store event data as published and parse it once at delivery. `publish` used to store the schema's output and the processor parsed that again as input, so `z.date()` fields were dead-lettered on their first claim on Postgres, Redis and DynamoDB (while passing on the memory store), transforms ran twice, and transforms whose output isn't valid input never delivered. Now:
+  - the event keeps the data passed to `publish` (the schema's input), and handlers and `priority`/`perKey`/`defer` functions get the parsed output, with transforms applied once;
+  - `publish` validates the data in the form the store hands it back (new optional `TxOBStore.roundTripData`), so data a store can't keep, like a `Date` under `z.date()` in a JSON store, throws `TxOBValidationError` at publish with a hint to use `z.coerce.date()`;
+  - the memory store keeps event data as JSON like the Postgres, Redis and DynamoDB stores.
+
+  **Behavior change:** publishes that used to be dead-lettered at delivery now throw, and new rows in `txob_events.data` hold the input shape. Events stored by 0.6.0 deliver as before. See MIGRATING.md.
+
+- [#98](https://github.com/osbytes/txob/pull/98) [`84faea4`](https://github.com/osbytes/txob/commit/84faea4786ae058cdfe3d8d59bf8636232c5c482) Thanks [@dillonstreator](https://github.com/dillonstreator)! - Fix three ways one bad delivery could stall processing, and make the documented `defer` opt-out real:
+  - **Deleted events:** a pending delivery whose event was deleted (e.g. by a retention job; only Postgres cascades) crashed every MongoDB processor through an unhandled rejection, wedged the whole Redis claim batch with climbing attempts, and was claimed again forever on DynamoDB. These stores now mark such deliveries dead with `last_error` "event '...' not found", and the processor marks dead any delivery a store returns without its event and no longer lets an unexpected error escape as an unhandled rejection.
+  - **`perKey` keys:** a key function returning `undefined`, which its type allows, blocked every handler of the event forever. `undefined` now means no key, like `null`.
+  - **Fan-out errors:** a `priority`, `perKey` key or `defer` function that throws or returns an invalid value still keeps the event unfanned, but only for the failing handler's `retry.maxAttempts` fan-out attempts; then its delivery is created dead with the error and the event's other handlers run. `TxOBNewDelivery` gains an optional `error` that stores must honor (custom stores: see MIGRATING.md).
+  - **`defer` functions** are now called for events published with `defer` and can override it, as the docs said; returning `null`/`undefined` keeps the publisher's `defer_until`. **Behavior change:** a `defer` function that returns a value for such events used to be ignored and now wins. Static `defer` values are still overridden by `publish`.
+
 ## 0.6.0
 
 ### Minor Changes
