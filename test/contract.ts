@@ -11,7 +11,16 @@ import {
   type TxOBStore,
   type WakeupEmitter,
 } from "../src/index.js";
-import { delay, schema, silentLogger, waitFor } from "./helpers.js";
+import {
+  centsSchema,
+  coercedDateSchema,
+  dateSchema,
+  delay,
+  schema,
+  shoutSchema,
+  silentLogger,
+  waitFor,
+} from "./helpers.js";
 
 export type ContractDelivery = {
   event_id: string;
@@ -40,6 +49,11 @@ const eventSchemas = {
   OrderPlaced: schema<{ orderId: string; accountId: string }>(),
   DeliveryDead: schema<{ eventId: string; handler: string }>(),
   Unhandled: schema<{ n: number }>(),
+  // Schemas whose output differs from their input
+  Reminder: dateSchema,
+  Scheduled: coercedDateSchema,
+  Greeted: shoutSchema,
+  Charged: centsSchema,
 };
 type Schemas = typeof eventSchemas;
 
@@ -91,6 +105,10 @@ export const runStoreContract = <TTx>(
       OrderPlaced: {},
       DeliveryDead: {},
       Unhandled: {},
+      Reminder: {},
+      Scheduled: {},
+      Greeted: {},
+      Charged: {},
     };
 
     const publishUsers = (count: number) =>
@@ -138,6 +156,132 @@ export const runStoreContract = <TTx>(
             }),
           ),
         ).rejects.toThrow("userId must be a string");
+      });
+    });
+
+    describe("event data", () => {
+      it("gives handlers and fan-out functions the schema's output, with transforms applied once", async () => {
+        const seen: Record<string, unknown[]> = {};
+        const see = (name: string, value: unknown) =>
+          void (seen[name] ??= []).push(value);
+        const at = new Date(Date.now() - 1_000);
+        startProcessor({
+          handlerMap: {
+            ...baseHandlers,
+            Greeted: {
+              greet: {
+                priority: (event) => {
+                  see("priority", event.data.name);
+                  return 0;
+                },
+                concurrency: {
+                  perKey: {
+                    key: (event) => {
+                      see("key", event.data.name);
+                      return event.data.name;
+                    },
+                    limit: 1,
+                  },
+                },
+                handler: async (event) => see("greet", event.data),
+              },
+            },
+            Scheduled: {
+              remind: {
+                defer: (event) => {
+                  see("defer", event.data.at);
+                  return { until: event.data.at };
+                },
+                handler: async (event) => see("remind", event.data.at),
+              },
+            },
+            Charged: { bill: async (event) => see("bill", event.data) },
+          },
+        });
+        const published = await h.transaction(async (tx) => [
+          await outbox.publish(tx, "Greeted", { name: "bob" }),
+          await outbox.publish(tx, "Scheduled", { at }),
+          await outbox.publish(tx, "Charged", { cents: "250" }),
+        ]);
+        expect(published.map((e) => e.data)).toEqual([
+          { name: "bob!" },
+          { at },
+          { cents: 250 },
+        ]);
+        await waitFor(
+          async () => (await deliveriesBy("completed")).length === 3,
+        );
+        expect(seen.greet).toEqual([{ name: "bob!" }]);
+        expect(seen.priority).toEqual(["bob!"]);
+        expect(seen.key).toEqual(["bob!"]);
+        expect(seen.bill).toEqual([{ cents: 250 }]);
+        expect(seen.defer).toEqual([at]);
+        expect(seen.remind).toEqual([at]);
+        expect(seen.defer[0]).toBeInstanceOf(Date);
+        expect(seen.remind[0]).toBeInstanceOf(Date);
+      });
+
+      it("rejects at publish data the store can't hand back in a form the schema accepts", async () => {
+        const at = new Date();
+        const stored = h.store.roundTripData
+          ? h.store.roundTripData({ at })
+          : { at };
+        const keepsDates = (stored as { at: unknown }).at instanceof Date;
+        const seen: unknown[] = [];
+        startProcessor({
+          handlerMap: {
+            ...baseHandlers,
+            Reminder: {
+              remind: async (event) => void seen.push(event.data.at),
+            },
+          },
+        });
+        const published = h.transaction((tx) =>
+          outbox.publish(tx, "Reminder", { at }),
+        );
+        if (keepsDates) {
+          await published;
+          await waitFor(
+            async () => (await deliveriesBy("completed")).length === 1,
+          );
+          expect(seen).toEqual([at]);
+        } else {
+          // A JSON store gives the date back as a string, which `z.date()` would reject at
+          // delivery; failing the publish surfaces that in the caller's transaction instead
+          await expect(published).rejects.toThrow(
+            /'Reminder' as stored: expected date\..*z\.coerce\.date\(\)/,
+          );
+          expect(await h.getEvents()).toHaveLength(0);
+        }
+        expect(await deliveriesBy("dead")).toHaveLength(0);
+      });
+
+      it("delivers events stored by 0.6.0, which hold the schema's output", async () => {
+        const at = new Date(Date.now() - 1_000);
+        const seen: unknown[] = [];
+        startProcessor({
+          handlerMap: {
+            ...baseHandlers,
+            Scheduled: {
+              remind: async (event) => void seen.push(event.data.at),
+            },
+          },
+        });
+        // 0.6.0 passed the output, { at: Date }, to insertEvent
+        await h.transaction((tx) =>
+          h.store.insertEvent(tx, {
+            id: "stored-by-0.6.0",
+            type: "Scheduled",
+            data: { at },
+            correlation_id: null,
+            created_at: new Date(),
+            defer_until: null,
+          }),
+        );
+        await waitFor(
+          async () => (await deliveriesBy("completed")).length === 1,
+        );
+        expect(seen).toEqual([at]);
       });
     });
 
