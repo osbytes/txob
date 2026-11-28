@@ -5,3 +5,4 @@ coverage
 *.tsbuildinfo
 tsconfig.tsbuildinfo
 test/prisma/generated
+.DS_Store
