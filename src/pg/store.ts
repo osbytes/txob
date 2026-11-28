@@ -122,6 +122,25 @@ const toJson = (value: unknown) =>
 const ms = (param: string) => `(${param}::float8 * interval '1 millisecond')`;
 
 /**
+ * Explains the error from tables created before 0.6, which lack `defer_until`: `migrate`
+ * creates missing tables but doesn't add columns to existing ones.
+ */
+const explainMissingDeferUntil = (error: unknown, events: string): unknown => {
+  for (let e: unknown = error; e instanceof Error; e = e.cause) {
+    if (
+      e.message.includes("defer_until") &&
+      e.message.includes("does not exist")
+    ) {
+      return new Error(
+        `${events} has no defer_until column. txob 0.6 added it, and migrate() doesn't add columns to existing tables; run ALTER TABLE ${events} ADD COLUMN IF NOT EXISTS defer_until TIMESTAMPTZ (see MIGRATING.md)`,
+        { cause: error },
+      );
+    }
+  }
+  return error;
+};
+
+/**
  * Postgres store. Run `migrate` (or apply `getMigrationSql`) before use.
  *
  * Publish events with `outbox.publish(tx, ...)` where `tx` is the connection your
@@ -236,28 +255,36 @@ UPDATE ${deliveries} SET
 WHERE event_id = $1 AND handler = $2 AND lease_token = $3::uuid
 RETURNING 1`;
 
+  const withColumnCheck = <T>(query: Promise<T>): Promise<T> =>
+    query.catch((error: unknown) => {
+      throw explainMissingDeferUntil(error, events);
+    });
+
   return {
     roundTripData: jsonRoundTrip,
 
     insertEvent: async (tx, event) => {
-      await db.queryIn(
-        tx,
-        `INSERT INTO ${events} (id, type, data, correlation_id, created_at, defer_until) VALUES ($1, $2, $3::text::jsonb, $4, $5, $6)`,
-        [
-          event.id,
-          event.type,
-          JSON.stringify(event.data),
-          event.correlation_id,
-          // ISO strings: some drivers (e.g. Drizzle on postgres.js) don't encode Dates
-          event.created_at.toISOString(),
-          event.defer_until?.toISOString() ?? null,
-        ],
+      await withColumnCheck(
+        db.queryIn(
+          tx,
+          `INSERT INTO ${events} (id, type, data, correlation_id, created_at, defer_until) VALUES ($1, $2, $3::text::jsonb, $4, $5, $6)`,
+          [
+            event.id,
+            event.type,
+            JSON.stringify(event.data),
+            event.correlation_id,
+            // ISO strings: some drivers (e.g. Drizzle on postgres.js) don't encode Dates
+            event.created_at.toISOString(),
+            event.defer_until?.toISOString() ?? null,
+          ],
+        ),
       );
     },
 
     claimEventsForFanout: async ({ types, limit, leaseMs }) => {
-      const rows = await db.query(
-        `
+      const rows = await withColumnCheck(
+        db.query(
+          `
 UPDATE ${events} e SET
   fanout_run_after = now() + ${ms("$3")},
   fanout_lease_token = gen_random_uuid(),
@@ -271,7 +298,8 @@ FROM (
 ) claimable
 WHERE e.id = claimable.id
 RETURNING e.id, e.type, e.data, e.correlation_id, e.created_at, e.defer_until, e.fanout_attempts, e.fanout_lease_token`,
-        [types, limit, leaseMs],
+          [types, limit, leaseMs],
+        ),
       );
       return rows.map((row) => ({
         ...row,
@@ -328,23 +356,29 @@ WHERE id = ANY($7::text[])`,
           s.rateLimit !== undefined,
       );
       if (limited.length === 0) {
-        const rows = await db.query(claimSql, params);
+        const rows = await withColumnCheck(db.query(claimSql, params));
         return (rows as DeliveryRow[]).map(toDelivery);
       }
 
       // Limits are checked against deliveries leased by every processor. Claims for a limited
       // handler are serialized with a transaction-scoped advisory lock so two processors can't
       // both see the same free capacity. Locks are taken in a fixed order to avoid deadlocks.
-      return db.transaction(async (tx) => {
-        await db.queryIn(
-          tx,
-          // Counted because some clients (Prisma) can't read the void lock results
-          `SELECT count(*)::int AS locked FROM (SELECT pg_advisory_xact_lock(hashtextextended(k, 0)) FROM (SELECT unnest($1::text[]) AS k ORDER BY 1) keys) locks`,
-          [limited.map((s) => `${lockNamespace}:${s.event_type}:${s.handler}`)],
-        );
-        const rows = await db.queryIn(tx, claimSql, params);
-        return (rows as DeliveryRow[]).map(toDelivery);
-      });
+      return withColumnCheck(
+        db.transaction(async (tx) => {
+          await db.queryIn(
+            tx,
+            // Counted because some clients (Prisma) can't read the void lock results
+            `SELECT count(*)::int AS locked FROM (SELECT pg_advisory_xact_lock(hashtextextended(k, 0)) FROM (SELECT unnest($1::text[]) AS k ORDER BY 1) keys) locks`,
+            [
+              limited.map(
+                (s) => `${lockNamespace}:${s.event_type}:${s.handler}`,
+              ),
+            ],
+          );
+          const rows = await db.queryIn(tx, claimSql, params);
+          return (rows as DeliveryRow[]).map(toDelivery);
+        }),
+      );
     },
 
     completeDelivery: async (delivery) => {

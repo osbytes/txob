@@ -7,7 +7,9 @@ import {
   getMigrationSql,
   migrate,
 } from "../src/pg/index.js";
+import { createOutbox } from "../src/index.js";
 import { runStoreContract } from "./contract.js";
+import { schema } from "./helpers.js";
 
 /**
  * Integration tests against a real Postgres. Skipped unless TXOB_TEST_PG_URL is set, e.g.
@@ -92,6 +94,46 @@ describe.skipIf(!connectionString)("postgres", () => {
         await pool.end();
       }
       void quiet;
+    });
+  });
+
+  describe("tables created before 0.6", () => {
+    it("explains the missing defer_until column instead of failing with a bare SQL error", async () => {
+      const { pool, tablePrefix } = await createIsolated();
+      try {
+        await pool.query(
+          `ALTER TABLE ${tablePrefix}events DROP COLUMN defer_until`,
+        );
+        const store = createPgStore({ pool, tablePrefix });
+        const outbox = createOutbox({
+          eventSchemas: { E: schema<{ n: number }>() },
+          store,
+        });
+        const expected =
+          /events" has no defer_until column\..*ADD COLUMN IF NOT EXISTS defer_until TIMESTAMPTZ \(see MIGRATING\.md\)/;
+        await expect(outbox.publish(pool, "E", { n: 1 })).rejects.toThrow(
+          expected,
+        );
+        await expect(
+          store.claimEventsForFanout({
+            types: ["E"],
+            limit: 1,
+            leaseMs: 1_000,
+          }),
+        ).rejects.toThrow(expected);
+        await expect(
+          store.claimDeliveries({
+            slots: [{ event_type: "E", handler: "h", limit: 1 }],
+            limit: 1,
+            leaseMs: 1_000,
+          }),
+        ).rejects.toThrow(expected);
+      } finally {
+        await pool.query(
+          `DROP TABLE ${tablePrefix}deliveries, ${tablePrefix}events, ${tablePrefix}rate_limit_claims; DROP FUNCTION ${tablePrefix}notify`,
+        );
+        await pool.end();
+      }
     });
   });
 
