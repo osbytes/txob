@@ -6,6 +6,7 @@ import {
   createMongoWakeupEmitter,
   migrate,
 } from "../src/mongodb/index.js";
+import { resolveCollections } from "../src/mongodb/store.js";
 import { runStoreContract } from "./contract.js";
 
 /**
@@ -51,6 +52,19 @@ describe.skipIf(!url)("mongodb", () => {
         await client.close();
       },
     };
+  });
+
+  it("reads its collections from the primary when the client prefers secondaries", () => {
+    const client = new MongoClient(url!, {
+      readPreference: "secondaryPreferred",
+    });
+    const { names: _, ...collections } = resolveCollections({
+      client,
+      db: "txob_read_preference",
+    });
+    for (const collection of Object.values(collections)) {
+      expect(collection.readPreference?.mode).toBe("primary");
+    }
   });
 
   describe("migrate", () => {

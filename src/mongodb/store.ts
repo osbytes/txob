@@ -61,7 +61,9 @@ type RateLimitClaimDoc = {
 
 export const resolveCollections = (opts: CreateMongoStoreOpts) => {
   const prefix = opts.collectionPrefix ?? "txob_";
-  const db = opts.client.db(opts.db);
+  // Claims read back what they just wrote (counts, leased documents), so they must not go to a
+  // lagging secondary even when the client prefers secondaries for the application's reads
+  const db = opts.client.db(opts.db, { readPreference: "primary" });
   return {
     names: {
       events: `${prefix}events`,
