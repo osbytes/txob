@@ -77,8 +77,10 @@ export type TxOBHandlerConfig<TEvent> = {
   priority?: number | ((event: TEvent) => number);
   /**
    * Delay before deliveries of this handler become claimable. `delayMs` counts from the
-   * event's `created_at`. Resolved when the event is fanned out, and overridden by a `defer`
-   * passed to `publish`. A function receives the event (including its `defer_until`).
+   * event's `created_at`. Resolved when the event is fanned out. A static value is overridden by
+   * a `defer` passed to `publish`. A function receives the event, including the publisher's
+   * `defer_until`, and decides: its result is used, and returning `null` or `undefined` keeps
+   * `defer_until` (or no delay if there is none).
    */
   defer?: TxOBDefer | ((event: TEvent) => TxOBDefer | null | undefined);
 };
@@ -260,7 +262,11 @@ export const compileHandlerMap = (
         backoff: retry.backoff ?? defaultBackoff,
         timeoutMs,
         priority: typeof priority === "function" ? priority : () => priority,
-        defer: typeof defer === "function" ? defer : () => defer,
+        defer:
+          typeof defer === "function"
+            ? defer
+            : // A publish-time defer overrides a static one
+              (event) => (event.defer_until ? null : defer),
       });
     }
     compiled.set(eventType, compiledHandlers);

@@ -1348,6 +1348,45 @@ export const runStoreContract = <TTx>(
         );
       });
 
+      it("lets a handler's defer function override the publish-time defer", async () => {
+        const seen: (Date | null)[] = [];
+        startProcessor({
+          handlerMap: {
+            ...baseHandlers,
+            UserCreated: {
+              waits: { defer: { delayMs: 1 }, handler: noop },
+              follows: { defer: () => null, handler: noop },
+              optsOut: {
+                defer: (event) => {
+                  seen.push(event.defer_until);
+                  return event.defer_until ? { delayMs: 0 } : null;
+                },
+                handler: noop,
+              },
+            },
+          },
+        });
+        const [event] = await h.transaction(async (tx) => [
+          await outbox.publish(
+            tx,
+            "UserCreated",
+            { userId: "u", email: "e" },
+            { defer: { delayMs: 60_000 } },
+          ),
+        ]);
+        await waitFor(
+          async () => (await deliveriesBy("completed")).length === 1,
+        );
+        await delay(100);
+        expect((await deliveriesBy("completed")).map((d) => d.handler)).toEqual(
+          ["optsOut"],
+        );
+        expect(
+          (await deliveriesBy("pending")).map((d) => d.handler).sort(),
+        ).toEqual(["follows", "waits"]);
+        expect(seen).toEqual([event.defer_until]);
+      });
+
       it("leaves events of types the processor doesn't handle unfanned", async () => {
         const { Unhandled: _, ...withoutUnhandled } = baseHandlers;
         startProcessor({

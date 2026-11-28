@@ -263,14 +263,21 @@ OrderPlaced: {
     defer: (event) => (event.data.reminderAt ? { until: event.data.reminderAt } : { delayMs: 86_400_000 }),
     handler: async (event) => {},
   },
+  // Static defer (or none): follows a publish-time defer
+  notifyWarehouse: { defer: { delayMs: 60_000 }, handler: async (event) => {} },
+  // Opts out of a publish-time defer
+  audit: {
+    defer: (event) => (event.defer_until ? { delayMs: 0 } : null),
+    handler: async (event) => {},
+  },
 },
 
-// Publish-time override: every handler of this event waits 10 minutes
+// Publish-time override: notifyWarehouse waits 10 minutes; defer functions decide for themselves
 await outbox.publish(tx, "OrderPlaced", data, { defer: { delayMs: 600_000 } });
 ```
 
 - **Resolved once, to a timestamp.** `publish` resolves its `defer` immediately and stores it on the event as `defer_until`. The processor resolves a handler's `defer` at fan-out, so a change to it applies to events fanned out afterwards. Either way the result is the delivery's `run_after`. `delayMs` counts from `created_at`, not from fan-out, so a processor that was down for an hour doesn't push "in 5 minutes" to "in 65 minutes", and repeated fan-outs of the same event agree.
-- **The publish-time `defer` wins** over the handler's for every handler of that event. The resolved time is available to handler `defer` functions and handlers as `event.defer_until`, so a handler can opt out of honoring it.
+- **The publish-time `defer` wins over a static one.** It applies to every handler of the event whose `defer` is a value or unset. A `defer` _function_ is called with the event, `event.defer_until` included, and decides: whatever it returns is used, and returning `null` or `undefined` keeps the publisher's `defer_until`. So a handler can opt out (`{ delayMs: 0 }` runs it right away) or wait longer. Handlers see `event.defer_until` too.
 - **Due deliveries are picked up promptly.** The processor that fanned the event out polls when the earliest deferred delivery is due; beyond `pollingIntervalMs`, the regular poll finds it.
 - **Priority still applies.** A deferred delivery competes with everything else that is due once its time comes.
 

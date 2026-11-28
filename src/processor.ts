@@ -605,16 +605,16 @@ export class EventProcessor<
         `${event.type}.${handler.name}: concurrency key must be a string, null or undefined, got ${typeof key}`,
       );
     }
-    // The publisher's request wins over the handler's default
+    // The handler's defer function sees event.defer_until and may override it; returning
+    // nothing (and any static defer) leaves the publisher's request in place
     const run_after =
-      event.defer_until ??
       resolveDefer(
         normalizeDefer(
           handler.defer(event),
           `${event.type}.${handler.name}.defer`,
         ),
         event,
-      );
+      ) ?? event.defer_until;
     return {
       event_id: event.id,
       event_type: event.type,
