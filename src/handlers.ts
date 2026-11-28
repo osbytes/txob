@@ -28,7 +28,11 @@ export type TxOBBackoffContext<TEvent> = {
 };
 
 export type TxOBRetryConfig<TEvent> = {
-  /** Total attempts before the delivery is marked dead. Default: 5. */
+  /**
+   * Total attempts before the delivery is marked dead. Default: 5. Also the number of fan-out
+   * attempts after which a delivery whose priority, concurrency key or defer can't be computed
+   * is created dead, so it doesn't hold up the event's other handlers.
+   */
   maxAttempts?: number;
   /** Delay before the next attempt, in ms or as a date. Default: exponential, 1s doubling up to 60s. */
   backoff?: (ctx: TxOBBackoffContext<TEvent>) => number | Date;
@@ -46,6 +50,7 @@ export type TxOBConcurrencyConfig<TEvent> = {
    * when the event is fanned out, so deliveries for different keys never block each other.
    */
   perKey?: {
+    /** `null` or `undefined` means no key: the delivery isn't limited per key. */
     key: (event: TEvent) => string | null | undefined;
     limit: number;
   };
@@ -72,8 +77,10 @@ export type TxOBHandlerConfig<TEvent> = {
   priority?: number | ((event: TEvent) => number);
   /**
    * Delay before deliveries of this handler become claimable. `delayMs` counts from the
-   * event's `created_at`. Resolved when the event is fanned out, and overridden by a `defer`
-   * passed to `publish`. A function receives the event (including its `defer_until`).
+   * event's `created_at`. Resolved when the event is fanned out. A static value is overridden by
+   * a `defer` passed to `publish`. A function receives the event, including the publisher's
+   * `defer_until`, and decides: its result is used, and returning `null` or `undefined` keeps
+   * `defer_until` (or no delay if there is none).
    */
   defer?: TxOBDefer | ((event: TEvent) => TxOBDefer | null | undefined);
 };
@@ -255,7 +262,11 @@ export const compileHandlerMap = (
         backoff: retry.backoff ?? defaultBackoff,
         timeoutMs,
         priority: typeof priority === "function" ? priority : () => priority,
-        defer: typeof defer === "function" ? defer : () => defer,
+        defer:
+          typeof defer === "function"
+            ? defer
+            : // A publish-time defer overrides a static one
+              (event) => (event.defer_until ? null : defer),
       });
     }
     compiled.set(eventType, compiledHandlers);

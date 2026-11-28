@@ -253,7 +253,7 @@ Each handler is either a function or a config object:
 
 - **Concurrency, per-key concurrency and rate limits are global.** `concurrency: 5` means at most 5 deliveries of the handler run at once across all processors. Running deliveries are counted by their live leases, so a processor that crashes keeps holding its share until its leases expire (at most `leaseMs`).
 - **Claims for a limited handler are serialized** (a transaction-scoped advisory lock on Postgres, a short-lived lock document on MongoDB). Claims take milliseconds, but if one handler sees very high claim rates, prefer a higher `concurrency` on the processor over many tiny claims.
-- **`priority`, the `perKey` key and `defer` are computed at fan-out** and stored with the delivery, so they're evaluated once per event, not per attempt.
+- **`priority`, the `perKey` key and `defer` are computed at fan-out** and stored with the delivery, so they're evaluated once per event, not per attempt. A key of `null` or `undefined` means the delivery has no key. If one of these functions throws or returns an invalid value, the event stays unfanned and is retried when its fan-out lease expires; once that has happened `retry.maxAttempts` times, the failing handler's delivery is created `dead` with the error as `last_error` (without calling `onDeliveryDead`), and the event's other handlers get their deliveries.
 - **`timeoutMs` cancels the handler's context.** When it elapses, the `signal` passed to the handler is aborted with a `TxOBTimeoutError` reason. Honoring it is up to the handler: pass the signal to `fetch`, database drivers and so on, or check `signal.aborted`. Whatever the handler then does decides the outcome. If it throws, the attempt fails and is retried; if it finishes successfully anyway, the delivery is completed. The lease stays renewed while the handler runs.
 - **Process-wide defaults** go in `handlerDefaults: { retry, timeoutMs }`.
 
@@ -268,14 +268,21 @@ OrderPlaced: {
     defer: (event) => (event.data.reminderAt ? { until: event.data.reminderAt } : { delayMs: 86_400_000 }),
     handler: async (event) => {},
   },
+  // Static defer (or none): follows a publish-time defer
+  notifyWarehouse: { defer: { delayMs: 60_000 }, handler: async (event) => {} },
+  // Opts out of a publish-time defer
+  audit: {
+    defer: (event) => (event.defer_until ? { delayMs: 0 } : null),
+    handler: async (event) => {},
+  },
 },
 
-// Publish-time override: every handler of this event waits 10 minutes
+// Publish-time override: notifyWarehouse waits 10 minutes; defer functions decide for themselves
 await outbox.publish(tx, "OrderPlaced", data, { defer: { delayMs: 600_000 } });
 ```
 
 - **Resolved once, to a timestamp.** `publish` resolves its `defer` immediately and stores it on the event as `defer_until`. The processor resolves a handler's `defer` at fan-out, so a change to it applies to events fanned out afterwards. Either way the result is the delivery's `run_after`. `delayMs` counts from `created_at`, not from fan-out, so a processor that was down for an hour doesn't push "in 5 minutes" to "in 65 minutes", and repeated fan-outs of the same event agree.
-- **The publish-time `defer` wins** over the handler's for every handler of that event. The resolved time is available to handler `defer` functions and handlers as `event.defer_until`, so a handler can opt out of honoring it.
+- **The publish-time `defer` wins over a static one.** It applies to every handler of the event whose `defer` is a value or unset. A `defer` _function_ is called with the event, `event.defer_until` included, and decides: whatever it returns is used, and returning `null` or `undefined` keeps the publisher's `defer_until`. So a handler can opt out (`{ delayMs: 0 }` runs it right away) or wait longer. Handlers see `event.defer_until` too.
 - **Due deliveries are picked up promptly.** The processor that fanned the event out polls when the earliest deferred delivery is due; beyond `pollingIntervalMs`, the regular poll finds it.
 - **Priority still applies.** A deferred delivery competes with everything else that is due once its time comes.
 
@@ -506,7 +513,7 @@ const processor = createEventProcessor({
 
 - **Requires a replica set or sharded cluster.** Atomic publishing and `onDeliveryDead` use multi-document transactions, and wakeups use change streams. A standalone server can run as a single-node replica set.
 - **Timestamps come from the processors' clocks.** Keep them synchronized (e.g. NTP); skew well below `leaseMs` is harmless.
-- **Retention:** deleting an event does not cascade. Delete its deliveries (`{ event_id }`) along with it.
+- **Retention:** deleting an event does not cascade. Delete its deliveries (`{ event_id }`) along with it, and only once none of them is `pending`. A pending delivery whose event is gone is marked dead (`last_error` "event '...' not found") when it is next claimed, without running its handler.
 
 ## Redis and Valkey
 
@@ -543,7 +550,7 @@ const processor = createEventProcessor({
 - **Durability** is whatever your persistence settings give you. For an outbox, use AOF (`appendfsync always` for no loss, `everysec` to risk up to a second) and `maxmemory-policy noeviction` so txob's keys are never evicted.
 - **Cluster:** all of txob's keys share the `{txob}` hash tag, so they live in one slot. To publish in the same `MULTI` as your writes, your keys must use the same hash tag. Cluster mode isn't covered by the test suite yet.
 - **ORMs:** Redis OM's `repository.save` can't join a `MULTI`, so writes made through it can't be published atomically. Write those keys with the client on the same `MULTI` instead.
-- **Retention:** completed deliveries keep their hash. Prune `{txob}:d:*`, `{txob}:e:*` and their entries in the `{txob}:deliveries` / `{txob}:events` sorted sets on a schedule.
+- **Retention:** completed deliveries keep their hash. Prune `{txob}:d:*`, `{txob}:e:*` and their entries in the `{txob}:deliveries` / `{txob}:events` sorted sets on a schedule, removing an event only once none of its deliveries is `pending`. A pending delivery whose event is gone is marked dead when it is next claimed, without running its handler.
 
 ## DynamoDB
 
@@ -625,7 +632,7 @@ await client.send(
 - **Per-key limits:** keys at their limit are filtered out of claim queries. If one key's backlog is larger than a claim reads (a few thousand deliveries), each claim continues where the last one stopped, so other keys at the same priority may wait a few polls but are never starved.
 - **Transactions** hold at most 100 items, and the event takes one of them. `onDeliveryDead` writes join the transaction that marks the delivery dead, so they share that limit.
 - **Priorities** must be 32-bit integers. Timestamps come from the processors' clocks, so keep them synchronized.
-- **Retention:** add a TTL attribute in your own retention job, or delete completed `d#` and `e#` items on a schedule.
+- **Retention:** add a TTL attribute in your own retention job, or delete completed `d#` and `e#` items on a schedule. Remove an event only once none of its deliveries is `pending`; a pending delivery whose event is gone is marked dead when it is next claimed, without running its handler.
 
 ## Testing
 

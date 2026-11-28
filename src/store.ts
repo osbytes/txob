@@ -13,6 +13,12 @@ export type TxOBNewDelivery = {
   concurrency_key: string | null;
   /** Earliest claim time. `null` means claimable right away. */
   run_after: Date | null;
+  /**
+   * Set when the processor couldn't compute the delivery's priority, concurrency key or defer
+   * within the handler's `retry.maxAttempts` fan-out attempts. Create the delivery dead, with
+   * this as its last error; it is never claimed.
+   */
+  error?: TxOBSerializedError;
 };
 
 /**
@@ -121,6 +127,16 @@ export interface TxOBStore<TTx = unknown> {
     opts?: TxOBStoreOpts,
   ): Promise<void>;
 }
+
+/**
+ * The error recorded on a delivery whose event no longer exists (e.g. a retention job deleted it
+ * while the delivery was pending). Stores mark such deliveries dead instead of returning them.
+ */
+export const eventMissingError = (eventId: string): TxOBSerializedError => ({
+  message: `event '${eventId}' not found`,
+  name: "TxOBEventMissingError",
+  timestamp: new Date().toISOString(),
+});
 
 export const deliveryKey = (
   delivery: Pick<TxOBDelivery, "event_id" | "handler">,
