@@ -1,6 +1,31 @@
 import type { StandardSchemaV1 } from "@standard-schema/spec";
 
 /**
+ * The package ships ESM and CommonJS builds. When both load in one process (an ESM app with a
+ * CommonJS dependency that also imports txob), each has its own copy of these classes, and a
+ * plain `instanceof` fails across them: a handler throwing the CommonJS
+ * `ErrorUnprocessableEventHandler` would be retried by the ESM processor. Brand each class with a
+ * registered symbol so `instanceof` recognizes instances from either copy. Subclasses keep the
+ * default `instanceof`.
+ */
+const brand = (cls: abstract new (...args: never[]) => Error, name: string) => {
+  const key = Symbol.for(`txob.${name}`);
+  Object.defineProperty(cls.prototype, key, { value: true });
+  Object.defineProperty(cls, Symbol.hasInstance, {
+    value: function (this: unknown, value: unknown): boolean {
+      if (this !== cls) {
+        return Function.prototype[Symbol.hasInstance].call(this, value);
+      }
+      return (
+        typeof value === "object" &&
+        value !== null &&
+        (value as Record<symbol, unknown>)[key] === true
+      );
+    },
+  });
+};
+
+/**
  * TxOBError can be thrown by an event handler to indicate that the delivery should be retried.
  * It allows handlers to specify a custom backoff time via the `backoffUntil` property.
  *
@@ -77,3 +102,8 @@ export class TxOBTimeoutError extends Error {
     this.name = "TxOBTimeoutError";
   }
 }
+
+brand(TxOBError, "TxOBError");
+brand(ErrorUnprocessableEventHandler, "ErrorUnprocessableEventHandler");
+brand(TxOBValidationError, "TxOBValidationError");
+brand(TxOBTimeoutError, "TxOBTimeoutError");

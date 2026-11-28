@@ -6,6 +6,8 @@
     "ignoreDeprecations": "6.0",
     "outDir": "./dist/cjs",
     "declarationDir": "./dist/cjs",
-    "composite": false
+    "composite": false,
+    // Keep the build cache out of dist/ so it isn't published; `clean` removes it from here
+    "tsBuildInfoFile": "./tsconfig.cjs.tsbuildinfo"
   }
 }

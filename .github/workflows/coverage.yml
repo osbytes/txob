@@ -1,6 +1,13 @@
 name: Running Code Coverage
 
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  # Called by the release workflow, so nothing is published from a commit whose tests fail
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -56,9 +63,10 @@ jobs:
           done
           fail "replica set never became PRIMARY"
 
-      - name: Start Redis and DynamoDB Local
+      - name: Start Redis, Valkey and DynamoDB Local
         run: |
           docker run -d --name redis -p 6379:6379 redis:8-alpine
+          docker run -d --name valkey -p 6380:6379 valkey/valkey:8-alpine
           docker run -d --name dynamodb -p 8000:8000 amazon/dynamodb-local:latest
 
       - name: Generate Prisma Client for the adapter tests
@@ -67,6 +75,9 @@ jobs:
       - name: Typecheck
         run: pnpm typecheck
 
+      - name: Typecheck the examples
+        run: pnpm --filter ./examples/pg typecheck
+
       - name: Run the tests
         run: pnpm test:ci
         env:
@@ -74,6 +85,11 @@ jobs:
           TXOB_TEST_MONGO_URL: mongodb://localhost:27017/?directConnection=true
           TXOB_TEST_REDIS_URL: redis://localhost:6379
           TXOB_TEST_DYNAMODB_URL: http://localhost:8000
+
+      - name: Run the Redis store tests against Valkey
+        run: pnpm test --run test/redis.test.ts
+        env:
+          TXOB_TEST_REDIS_URL: redis://localhost:6380
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v2
