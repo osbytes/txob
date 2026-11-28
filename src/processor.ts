@@ -488,11 +488,37 @@ export class EventProcessor<
     let firstDue: Date | null = null;
     for (const event of events) {
       try {
+        // Priority, key and defer functions get the schema's output, like handlers do. If the
+        // data doesn't pass the schema, the deliveries get default settings and are marked
+        // dead when claimed, without running the handler.
+        let parsed: TxOBEvent | undefined;
+        try {
+          parsed = {
+            ...event,
+            data: await validateEventData(
+              event.type,
+              this.eventSchemas[event.type],
+              event.data,
+            ),
+          };
+        } catch (error) {
+          if (!(error instanceof TxOBValidationError)) throw error;
+        }
         const failed: { handler: CompiledHandler; error: unknown }[] = [];
         const eventDeliveries = (this.handlers.get(event.type) ?? []).map(
           (handler): TxOBNewDelivery => {
+            if (parsed === undefined) {
+              return {
+                event_id: event.id,
+                event_type: event.type,
+                handler: handler.name,
+                priority: 0,
+                concurrency_key: null,
+                run_after: event.defer_until,
+              };
+            }
             try {
-              return this.computeDelivery(event, handler);
+              return this.computeDelivery(parsed, handler);
             } catch (error) {
               failed.push({ handler, error });
               // Only created once the event's fan-out attempts are used up, see below
@@ -792,7 +818,9 @@ export class EventProcessor<
         );
       }
 
-      // Re-validate so handlers receive the schema's output type (e.g. coerced dates)
+      // The stored data is the schema's input, as published, so parsing it gives handlers the
+      // output with transforms applied once. (Events stored by 0.6.0 hold the output; those
+      // parse the same way they did then.)
       const schema = this.eventSchemas[delivery.event_type];
       try {
         event = {

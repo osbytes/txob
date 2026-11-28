@@ -1,3 +1,4 @@
+import { jsonRoundTrip } from "../json.js";
 import type { TxOBFanoutEvent, TxOBStore } from "../store.js";
 import type { TxOBDelivery, TxOBEvent } from "../types.js";
 import { resolveNames, type PgTableOpts } from "./schema.js";
@@ -236,6 +237,8 @@ WHERE event_id = $1 AND handler = $2 AND lease_token = $3::uuid
 RETURNING 1`;
 
   return {
+    roundTripData: jsonRoundTrip,
+
     insertEvent: async (tx, event) => {
       await db.queryIn(
         tx,

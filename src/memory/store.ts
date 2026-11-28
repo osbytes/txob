@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { jsonRoundTrip } from "../json.js";
 import { deliveryKey, type TxOBFanoutEvent, type TxOBStore } from "../store.js";
 import type {
   TxOBDelivery,
@@ -149,8 +150,15 @@ export const createMemoryStore = (): MemoryStore => {
           }),
       ),
 
+    // Keeps event data as JSON, like the Postgres, Redis and DynamoDB stores, so tests against
+    // this store catch data those stores can't round-trip
+    roundTripData: jsonRoundTrip,
+
     insertEvent: async (tx, event) => {
-      tx.events.push(event);
+      tx.events.push({
+        ...event,
+        data: jsonRoundTrip(event.data) as TxOBEvent["data"],
+      });
     },
 
     claimEventsForFanout: async ({ types, limit, leaseMs }) => {

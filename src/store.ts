@@ -62,6 +62,15 @@ export interface TxOBStore<TTx = unknown> {
   /** Insert an event using the caller's transaction. */
   insertEvent(tx: TTx, event: TxOBEvent): Promise<void>;
 
+  /**
+   * Event data as this store hands it back after `insertEvent` wrote it, e.g.
+   * `JSON.parse(JSON.stringify(data))` for a store that keeps JSON. `publish` validates this
+   * form, so data the store can't keep as is (such as a `Date` where the schema requires one,
+   * in a JSON store) is rejected when it is published instead of when it is delivered.
+   * Omit it if the store keeps data exactly as given.
+   */
+  roundTripData?(data: unknown): unknown;
+
   /** Lease up to `limit` events of `types` that have not yet been fanned out. */
   claimEventsForFanout(
     opts: TxOBStoreOpts & { types: string[]; limit: number; leaseMs: number },

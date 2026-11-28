@@ -19,6 +19,53 @@ export const schema = <T extends Record<string, unknown>>(
   },
 });
 
+/** Standard Schema whose output differs from its input, like zod's `.transform()`. */
+export const transformSchema = <TInput, TOutput>(
+  parse: (value: Record<string, unknown>) => TOutput | string,
+): StandardSchemaV1<TInput, TOutput> => ({
+  "~standard": {
+    version: 1,
+    vendor: "test",
+    validate: (value) => {
+      if (typeof value !== "object" || value === null) {
+        return { issues: [{ message: "expected object" }] };
+      }
+      const result = parse(value as Record<string, unknown>);
+      return typeof result === "string"
+        ? { issues: [{ message: result }] }
+        : { value: result };
+    },
+  },
+});
+
+/** Like `z.object({ at: z.date() })`: only a `Date` passes. */
+export const dateSchema = transformSchema<{ at: Date }, { at: Date }>((v) =>
+  v.at instanceof Date ? { at: v.at } : "expected date",
+);
+
+/** Like `z.object({ at: z.coerce.date() })`: an ISO string or a `Date` becomes a `Date`. */
+export const coercedDateSchema = transformSchema<
+  { at: Date | string },
+  { at: Date }
+>((v) => {
+  const at = new Date(v.at as string);
+  return Number.isNaN(at.getTime()) ? "expected date" : { at };
+});
+
+/** Like `z.object({ name: z.string().transform((s) => `${s}!`) })`. */
+export const shoutSchema = transformSchema<{ name: string }, { name: string }>(
+  (v) =>
+    typeof v.name === "string" ? { name: `${v.name}!` } : "expected name",
+);
+
+/** Like `z.object({ cents: z.string().transform(Number) })`: the output isn't valid input. */
+export const centsSchema = transformSchema<
+  { cents: string },
+  { cents: number }
+>((v) =>
+  typeof v.cents === "string" ? { cents: Number(v.cents) } : "expected cents",
+);
+
 export const waitFor = async (
   predicate: () => boolean | Promise<boolean>,
   { timeoutMs = 5_000, intervalMs = 10 } = {},

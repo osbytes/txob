@@ -15,6 +15,7 @@ import {
   type BatchGetCommandOutput,
   type TransactWriteCommandInput,
 } from "@aws-sdk/lib-dynamodb";
+import { jsonRoundTrip } from "../json.js";
 import {
   eventMissingError,
   type TxOBHandlerSlot,
@@ -578,6 +579,8 @@ export const createDynamoStore = (
   };
 
   return {
+    roundTripData: jsonRoundTrip,
+
     insertEvent: async (tx, event) => {
       tx.push({
         Put: {

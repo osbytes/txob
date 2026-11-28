@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { jsonRoundTrip } from "../json.js";
 import type { TxOBStore } from "../store.js";
 import type { TxOBDelivery, TxOBEvent } from "../types.js";
 import {
@@ -141,6 +142,8 @@ export const createRedisStore = <TClient extends RedisClientLike>(
   ];
 
   return {
+    roundTripData: jsonRoundTrip,
+
     insertEvent: async (multi, event) => {
       // Inside a MULTI, so the script is sent in full rather than by SHA
       driver.queue(multi as object, [

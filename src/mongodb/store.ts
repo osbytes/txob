@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  BSON,
   MongoBulkWriteError,
   MongoServerError,
   type ClientSession,
@@ -261,6 +262,13 @@ export const createMongoStore = (
   };
 
   return {
+    // BSON keeps Dates (unlike JSON) but, by default, turns undefined into null
+    roundTripData: (data) =>
+      BSON.deserialize(
+        BSON.serialize({ data }, events.bsonOptions),
+        events.bsonOptions,
+      ).data,
+
     insertEvent: async (session, event) => {
       await events.insertOne(
         {
