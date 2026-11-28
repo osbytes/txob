@@ -501,7 +501,7 @@ const processor = createEventProcessor({
 
 - **Requires a replica set or sharded cluster.** Atomic publishing and `onDeliveryDead` use multi-document transactions, and wakeups use change streams. A standalone server can run as a single-node replica set.
 - **Timestamps come from the processors' clocks.** Keep them synchronized (e.g. NTP); skew well below `leaseMs` is harmless.
-- **Retention:** deleting an event does not cascade. Delete its deliveries (`{ event_id }`) along with it.
+- **Retention:** deleting an event does not cascade. Delete its deliveries (`{ event_id }`) along with it, and only once none of them is `pending`. A pending delivery whose event is gone is marked dead (`last_error` "event '...' not found") when it is next claimed, without running its handler.
 
 ## Redis and Valkey
 
@@ -538,7 +538,7 @@ const processor = createEventProcessor({
 - **Durability** is whatever your persistence settings give you. For an outbox, use AOF (`appendfsync always` for no loss, `everysec` to risk up to a second) and `maxmemory-policy noeviction` so txob's keys are never evicted.
 - **Cluster:** all of txob's keys share the `{txob}` hash tag, so they live in one slot. To publish in the same `MULTI` as your writes, your keys must use the same hash tag. Cluster mode isn't covered by the test suite yet.
 - **ORMs:** Redis OM's `repository.save` can't join a `MULTI`, so writes made through it can't be published atomically. Write those keys with the client on the same `MULTI` instead.
-- **Retention:** completed deliveries keep their hash. Prune `{txob}:d:*`, `{txob}:e:*` and their entries in the `{txob}:deliveries` / `{txob}:events` sorted sets on a schedule.
+- **Retention:** completed deliveries keep their hash. Prune `{txob}:d:*`, `{txob}:e:*` and their entries in the `{txob}:deliveries` / `{txob}:events` sorted sets on a schedule, removing an event only once none of its deliveries is `pending`. A pending delivery whose event is gone is marked dead when it is next claimed, without running its handler.
 
 ## DynamoDB
 
@@ -620,7 +620,7 @@ await client.send(
 - **Per-key limits:** keys at their limit are filtered out of claim queries. If one key's backlog is larger than a claim reads (a few thousand deliveries), each claim continues where the last one stopped, so other keys at the same priority may wait a few polls but are never starved.
 - **Transactions** hold at most 100 items, and the event takes one of them. `onDeliveryDead` writes join the transaction that marks the delivery dead, so they share that limit.
 - **Priorities** must be 32-bit integers. Timestamps come from the processors' clocks, so keep them synchronized.
-- **Retention:** add a TTL attribute in your own retention job, or delete completed `d#` and `e#` items on a schedule.
+- **Retention:** add a TTL attribute in your own retention job, or delete completed `d#` and `e#` items on a schedule. Remove an event only once none of its deliveries is `pending`; a pending delivery whose event is gone is marked dead when it is next claimed, without running its handler.
 
 ## Testing
 

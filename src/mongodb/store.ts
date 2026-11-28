@@ -6,7 +6,12 @@ import {
   type Filter,
   type MongoClient,
 } from "mongodb";
-import type { TxOBFanoutEvent, TxOBHandlerSlot, TxOBStore } from "../store.js";
+import {
+  eventMissingError,
+  type TxOBFanoutEvent,
+  type TxOBHandlerSlot,
+  type TxOBStore,
+} from "../store.js";
 import type { TxOBDelivery, TxOBEvent, TxOBSerializedError } from "../types.js";
 
 export type MongoCollectionOpts = {
@@ -430,18 +435,38 @@ export const createMongoStore = (
           .find({ _id: { $in: [...new Set(claimed.map((d) => d.event_id))] } })
           .toArray();
         const eventsById = new Map(eventDocs.map((e) => [e._id, toEvent(e)]));
-        return claimed.map(
-          (d): TxOBDelivery => ({
-            event_id: d.event_id,
-            event_type: d.event_type,
-            handler: d.handler,
-            attempts: d.attempts,
-            priority: d.priority,
-            concurrency_key: d.concurrency_key,
-            lease_token: token,
-            event: eventsById.get(d.event_id)!,
-          }),
+        // A delivery whose event was deleted while it was pending has nothing to run
+        await Promise.all(
+          claimed
+            .filter((d) => !eventsById.has(d.event_id))
+            .map((d) =>
+              deliveries.updateOne(
+                { _id: d._id, lease_token: token },
+                {
+                  $set: {
+                    status: "dead",
+                    completed_at: new Date(),
+                    lease_token: null,
+                    last_error: eventMissingError(d.event_id),
+                  },
+                },
+              ),
+            ),
         );
+        return claimed
+          .filter((d) => eventsById.has(d.event_id))
+          .map(
+            (d): TxOBDelivery => ({
+              event_id: d.event_id,
+              event_type: d.event_type,
+              handler: d.handler,
+              attempts: d.attempts,
+              priority: d.priority,
+              concurrency_key: d.concurrency_key,
+              lease_token: token,
+              event: eventsById.get(d.event_id)!,
+            }),
+          );
       } finally {
         if (locked.length > 0) {
           await locks.deleteMany({ _id: { $in: locked }, token });

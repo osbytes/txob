@@ -23,6 +23,7 @@ import {
 import { sleep } from "./sleep.js";
 import {
   deliveryKey,
+  eventMissingError,
   type TxOBHandlerSlot,
   type TxOBNewDelivery,
   type TxOBStore,
@@ -617,6 +618,12 @@ export class EventProcessor<
         );
         continue;
       }
+      if (!delivery.event) {
+        // Its event was deleted while it was pending (the built-in stores mark these dead
+        // themselves); there is nothing to run
+        await this.markEventMissing(delivery);
+        continue;
+      }
       // Reclaiming a delivery this processor still runs means the old lease lapsed
       for (const previous of this.active.values()) {
         if (
@@ -634,19 +641,57 @@ export class EventProcessor<
         leaseExpiresAt: claimedAt + this.opts.leaseMs,
       };
       this.active.set(activeKey(delivery), active);
-      void this.runDelivery(active).finally(() => {
-        this.active.delete(activeKey(delivery));
-        // Finishing frees capacity, and for a limited handler it can unblock queued work
-        const limited =
-          handler.concurrency !== undefined || handler.perKey !== undefined;
-        if (this.state === "started" && (this.backlog || limited)) {
-          this.requestTick();
-        }
-        if (this.active.size === 0) {
-          this.drained?.();
-        }
-      });
+      void this.runDelivery(active)
+        .catch((error) => {
+          // Not expected: executeDelivery records every outcome. The lease expires and the
+          // delivery is retried.
+          this.opts.logger?.error(
+            { eventId: delivery.event_id, handler: delivery.handler, error },
+            "error running delivery",
+          );
+        })
+        .finally(() => {
+          this.active.delete(activeKey(delivery));
+          // Finishing frees capacity, and for a limited handler it can unblock queued work
+          const limited =
+            handler.concurrency !== undefined || handler.perKey !== undefined;
+          if (this.state === "started" && (this.backlog || limited)) {
+            this.requestTick();
+          }
+          if (this.active.size === 0) {
+            this.drained?.();
+          }
+        });
     }
+  }
+
+  private async markEventMissing(delivery: TxOBDelivery): Promise<void> {
+    const logContext = {
+      eventId: delivery.event_id,
+      type: delivery.event_type,
+      handler: delivery.handler,
+    };
+    const error = eventMissingError(delivery.event_id);
+    this.opts.logger?.error(
+      { ...logContext, error },
+      "event not found; delivery dead",
+    );
+    let outcome: (typeof TxOBTelemetryDeliveryOutcome)[keyof typeof TxOBTelemetryDeliveryOutcome];
+    try {
+      outcome = (await this.store.failDelivery(delivery, {
+        error,
+        run_after: null,
+      }))
+        ? TxOBTelemetryDeliveryOutcome.Dead
+        : TxOBTelemetryDeliveryOutcome.LeaseLost;
+    } catch (err) {
+      outcome = TxOBTelemetryDeliveryOutcome.Retry;
+      this.opts.logger?.error(
+        { ...logContext, error: err },
+        "error recording delivery result",
+      );
+    }
+    this.recordDelivery(delivery, outcome);
   }
 
   private async runDelivery(active: ActiveDelivery): Promise<void> {

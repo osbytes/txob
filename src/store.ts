@@ -113,6 +113,16 @@ export interface TxOBStore<TTx = unknown> {
   ): Promise<void>;
 }
 
+/**
+ * The error recorded on a delivery whose event no longer exists (e.g. a retention job deleted it
+ * while the delivery was pending). Stores mark such deliveries dead instead of returning them.
+ */
+export const eventMissingError = (eventId: string): TxOBSerializedError => ({
+  message: `event '${eventId}' not found`,
+  name: "TxOBEventMissingError",
+  timestamp: new Date().toISOString(),
+});
+
 export const deliveryKey = (
   delivery: Pick<TxOBDelivery, "event_id" | "handler">,
 ): string => `${delivery.event_id}:${delivery.handler}`;

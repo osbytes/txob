@@ -217,6 +217,7 @@ export const createRedisStore = <TClient extends RedisClientLike>(
             optional(s.rateLimit?.max),
             optional(s.rateLimit?.durationMs),
           ]),
+          new Date().toISOString(),
         ],
       );
       return rows.map(([, deliveryFlat, eventFlat]) => {

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { DeleteTableCommand, DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
+  DeleteCommand,
   DynamoDBDocumentClient,
   ScanCommand,
   TransactWriteCommand,
@@ -73,6 +74,11 @@ describe.skipIf(!url)("dynamodb", () => {
                 ? null
                 : new Date(item.fanned_out_at),
           })),
+      deleteEvent: async (id) => {
+        await doc.send(
+          new DeleteCommand({ TableName: tableName, Key: { pk: `e#${id}` } }),
+        );
+      },
       teardown: async () => {
         await client.send(new DeleteTableCommand({ TableName: tableName }));
         client.destroy();

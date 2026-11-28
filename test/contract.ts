@@ -28,6 +28,8 @@ export type ContractHarness<TTx> = {
   getEvents(): Promise<
     { id: string; type: string; fanned_out_at: Date | null }[]
   >;
+  /** Deletes an event as a retention job would, if the store allows it. */
+  deleteEvent?(id: string): Promise<void>;
   /** A wakeup source driven by the store's inserts, if the store has one. */
   createWakeupEmitter?(): Promise<WakeupEmitter>;
   teardown(): Promise<void>;
@@ -976,6 +978,65 @@ export const runStoreContract = <TTx>(
         );
         await waitFor(async () => (await deliveriesBy("dead")).length === 1);
         expect(calls).toBe(0);
+      });
+
+      it("marks deliveries whose event was deleted dead, and keeps processing", async (ctx) => {
+        if (!h.deleteEvent) return ctx.skip();
+        const [gone, kept] = await publishUsers(2);
+        // Fan out without a processor, so both deliveries are pending when the event goes
+        const fanned = await h.store.claimEventsForFanout({
+          types: ["UserCreated"],
+          limit: 10,
+          leaseMs: 5_000,
+        });
+        await h.store.completeFanout({
+          event_ids: fanned.map((e) => e.id),
+          deliveries: fanned.map((e) => ({
+            event_id: e.id,
+            event_type: "UserCreated",
+            handler: "email",
+            priority: 0,
+            concurrency_key: String(e.data.userId),
+            run_after: null,
+          })),
+        });
+        // A retention job that deletes events doesn't cascade outside Postgres
+        await h.deleteEvent(gone.id);
+        const ran: string[] = [];
+        startProcessor({
+          handlerMap: {
+            ...baseHandlers,
+            UserCreated: {
+              email: {
+                concurrency: {
+                  limit: 5,
+                  perKey: { key: (event) => event.data.userId, limit: 1 },
+                },
+                handler: async (event) => void ran.push(event.id),
+              },
+            },
+          },
+        });
+        await waitFor(
+          async () => (await deliveriesBy("completed")).length === 1,
+        );
+        // Postgres deletes the delivery along with its event; the other stores mark it dead
+        await waitFor(async () =>
+          (await h.getDeliveries())
+            .filter((d) => d.event_id === gone.id)
+            .every((d) => d.status === "dead"),
+        );
+        for (const d of (await h.getDeliveries()).filter(
+          (d) => d.event_id === gone.id,
+        )) {
+          expect(JSON.stringify(d)).toContain("not found");
+        }
+        // Still processing
+        const [later] = await publishUsers(1);
+        await waitFor(
+          async () => (await deliveriesBy("completed")).length === 2,
+        );
+        expect(ran).toEqual([kept.id, later.id]);
       });
 
       it("cancels the handler's signal after timeoutMs and lets the handler decide the outcome", async () => {

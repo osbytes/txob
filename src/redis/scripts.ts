@@ -216,7 +216,8 @@ return created
 
 /**
  * ARGV: P, leaseMs, limit, token, slot count, then per slot: type, handler, limit,
- * concurrency, per-key limit, rate max, rate window ms ('' for no limit).
+ * concurrency, per-key limit, rate max, rate window ms ('' for no limit), then the timestamp
+ * (ISO) to record on deliveries whose event is missing.
  * Returns [delivery id, delivery hash, event hash][]
  */
 export const claimDeliveriesScript = `${common}
@@ -338,14 +339,22 @@ for i = 1, math.min(limit, #picks) do
   redis.call('ZREM', p.zkey, p.member)
   if p.key then table.insert(taken_keys, p) end
   redis.call('HDEL', dk, 'ready_member')
-  redis.call('HINCRBY', dk, 'attempts', 1)
-  redis.call('HSET', dk, 'lease_token', token, 'run_after', expires)
-  redis.call('ZADD', slot_key('leased', p.t, p.h), expires, p.id)
-  local ck = redis.call('HGET', dk, 'concurrency_key')
-  if ck then redis.call('ZADD', key_key(p.t, p.h, ck), expires, p.id) end
-  if p.rated then redis.call('ZADD', slot_key('rl', p.t, p.h), now, token .. ':' .. i) end
   local eid = redis.call('HGET', dk, 'event_id')
-  table.insert(out, { p.id, redis.call('HGETALL', dk), redis.call('HGETALL', P .. 'e:' .. eid) })
+  local ek = P .. 'e:' .. eid
+  if redis.call('EXISTS', ek) == 0 then
+    -- The event was deleted while the delivery was pending: nothing to run
+    redis.call('HSET', dk, 'status', 'dead', 'completed_at', now, 'last_error', cjson.encode({
+      message = "event '" .. eid .. "' not found", name = 'TxOBEventMissingError',
+      timestamp = ARGV[#ARGV] }))
+  else
+    redis.call('HINCRBY', dk, 'attempts', 1)
+    redis.call('HSET', dk, 'lease_token', token, 'run_after', expires)
+    redis.call('ZADD', slot_key('leased', p.t, p.h), expires, p.id)
+    local ck = redis.call('HGET', dk, 'concurrency_key')
+    if ck then redis.call('ZADD', key_key(p.t, p.h, ck), expires, p.id) end
+    if p.rated then redis.call('ZADD', slot_key('rl', p.t, p.h), now, token .. ':' .. i) end
+    table.insert(out, { p.id, redis.call('HGETALL', dk), redis.call('HGETALL', ek) })
+  end
 end
 for _, p in ipairs(taken_keys) do refresh_head(p.t, p.h, p.key) end
 return out

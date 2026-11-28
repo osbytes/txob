@@ -92,6 +92,9 @@ const harness = async <TClient extends RedisClientLike & { multi(): any }>(
         }),
       );
     },
+    deleteEvent: async (id: string) => {
+      await inspect.command(["DEL", `${prefix}e:${id}`]);
+    },
     createWakeupEmitter: () => createRedisWakeupEmitter(opts),
     teardown: async () => {
       let cursor = "0";

@@ -15,8 +15,13 @@ import {
   type BatchGetCommandOutput,
   type TransactWriteCommandInput,
 } from "@aws-sdk/lib-dynamodb";
-import type { TxOBHandlerSlot, TxOBNewDelivery, TxOBStore } from "../store.js";
-import type { TxOBDelivery, TxOBEvent } from "../types.js";
+import {
+  eventMissingError,
+  type TxOBHandlerSlot,
+  type TxOBNewDelivery,
+  type TxOBStore,
+} from "../store.js";
+import type { TxOBDelivery, TxOBEvent, TxOBSerializedError } from "../types.js";
 import {
   defaultTableName,
   fanoutIndex,
@@ -258,6 +263,28 @@ export const createDynamoStore = (
     if (items.length === 1) return update(deliveryUpdate);
     return transact(items);
   };
+
+  /** Marks a delivery dead, fenced by its lease token. */
+  const markDead = (
+    d: TxOBDelivery,
+    error: TxOBSerializedError,
+    extra: DynamoTransactItems = [],
+  ): Promise<boolean> =>
+    fenced(
+      d,
+      {
+        UpdateExpression:
+          "SET #status = :dead, completed_at = :now, last_error = :error REMOVE lease_token, queue_pk, queue_sk",
+        ExpressionAttributeNames: { "#status": "status" },
+        ExpressionAttributeValues: {
+          ":dead": "dead",
+          ":now": Date.now(),
+          ":error": JSON.stringify(error),
+        },
+      },
+      releaseHolder(d),
+      extra,
+    );
 
   /** Due deliveries of a handler in claim order, skipping keys in `exclude`. */
   const queryQueue = async (
@@ -749,19 +776,33 @@ export const createDynamoStore = (
 
       const flat = leased.flat();
       const events = await getEvents(flat.map(({ item }) => item.event_id));
+      const toDelivery = ({ item, token }: (typeof flat)[number]) => ({
+        event_id: item.event_id,
+        event_type: item.event_type,
+        handler: item.handler,
+        attempts: item.attempts + 1,
+        priority: item.priority,
+        concurrency_key: item.concurrency_key ?? null,
+        lease_token: token,
+      });
+      // A delivery whose event was deleted while it was pending has nothing to run
+      await Promise.all(
+        flat
+          .filter(({ item }) => !events.has(item.event_id))
+          .map((leasedItem) =>
+            markDead(
+              toDelivery(leasedItem) as TxOBDelivery,
+              eventMissingError(leasedItem.item.event_id),
+            ),
+          ),
+      );
       return flat
         .filter(({ item }) => events.has(item.event_id))
         .sort((a, b) => (claimOrder(a.item) < claimOrder(b.item) ? -1 : 1))
         .map(
-          ({ item, token }): TxOBDelivery => ({
-            event_id: item.event_id,
-            event_type: item.event_type,
-            handler: item.handler,
-            attempts: item.attempts + 1,
-            priority: item.priority,
-            concurrency_key: item.concurrency_key ?? null,
-            lease_token: token,
-            event: events.get(item.event_id)!,
+          (leasedItem): TxOBDelivery => ({
+            ...toDelivery(leasedItem),
+            event: events.get(leasedItem.item.event_id)!,
           }),
         );
     },
@@ -796,28 +837,21 @@ export const createDynamoStore = (
         if (current?.lease_token !== d.lease_token) return false;
         await failOpts.within(extra);
       }
-      const error = JSON.stringify(failure.error);
-      const input = failure.run_after
-        ? {
-            UpdateExpression:
-              "SET run_after = :run_after, queue_sk = :sk, last_error = :error REMOVE lease_token",
-            ExpressionAttributeValues: {
-              ":run_after": failure.run_after.getTime(),
-              ":sk": queueSk(failure.run_after.getTime(), deliveryId(d)),
-              ":error": error,
-            },
-          }
-        : {
-            UpdateExpression:
-              "SET #status = :dead, completed_at = :now, last_error = :error REMOVE lease_token, queue_pk, queue_sk",
-            ExpressionAttributeNames: { "#status": "status" },
-            ExpressionAttributeValues: {
-              ":dead": "dead",
-              ":now": Date.now(),
-              ":error": error,
-            },
-          };
-      return fenced(d, input, releaseHolder(d), extra);
+      if (!failure.run_after) return markDead(d, failure.error, extra);
+      return fenced(
+        d,
+        {
+          UpdateExpression:
+            "SET run_after = :run_after, queue_sk = :sk, last_error = :error REMOVE lease_token",
+          ExpressionAttributeValues: {
+            ":run_after": failure.run_after.getTime(),
+            ":sk": queueSk(failure.run_after.getTime(), deliveryId(d)),
+            ":error": JSON.stringify(failure.error),
+          },
+        },
+        releaseHolder(d),
+        extra,
+      );
     },
 
     extendLeases: async (deliveries, { leaseMs }) => {
