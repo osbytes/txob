@@ -7,14 +7,23 @@ on:
 # One release run at a time; a newer push to main supersedes a queued one
 concurrency: ${{ github.workflow }}-${{ github.ref }}
 
-permissions:
-  contents: write # push the version branch and tags, create GitHub releases
-  pull-requests: write # open and update the "Version Packages" PR
-  id-token: write # npm trusted publishing (OIDC) and provenance
+permissions: {}
 
 jobs:
+  # The full test suite against every store; the release job only runs once it passes
+  test:
+    uses: ./.github/workflows/coverage.yml
+    permissions:
+      contents: read
+    secrets: inherit
+
   release:
+    needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the version branch and tags, create GitHub releases
+      pull-requests: write # open and update the "Version Packages" PR
+      id-token: write # npm trusted publishing (OIDC) and provenance
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
