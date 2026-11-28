@@ -186,15 +186,16 @@ export const createMemoryStore = (): MemoryStore => {
       for (const d of newDeliveries) {
         const key = deliveryKey(d);
         if (deliveries.has(key)) continue;
+        const { error, ...fields } = d;
         deliveries.set(key, {
-          ...d,
-          status: "pending",
+          ...fields,
+          status: error ? "dead" : "pending",
           attempts: 0,
           run_after: d.run_after?.getTime() ?? Date.now(),
           lease_token: null,
-          last_error: null,
+          last_error: error ?? null,
           created_at: sequence++,
-          completed_at: null,
+          completed_at: error ? new Date() : null,
         });
         inserted++;
       }

@@ -326,16 +326,16 @@ export const createMongoStore = (
         try {
           await deliveries.insertMany(
             newDeliveries.map(
-              (d): DeliveryDoc => ({
+              ({ error, ...d }): DeliveryDoc => ({
                 _id: deliveryId(d.event_id, d.handler),
                 ...d,
-                status: "pending",
+                status: error ? "dead" : "pending",
                 attempts: 0,
                 run_after: d.run_after ?? now,
                 lease_token: null,
-                last_error: null,
+                last_error: error ?? null,
                 created_at: now,
-                completed_at: null,
+                completed_at: error ? now : null,
               }),
             ),
             { ordered: false },

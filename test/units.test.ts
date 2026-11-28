@@ -273,6 +273,45 @@ describe("EventProcessor with a faulty store", () => {
     expect(base.getDeliveries()).toHaveLength(0);
   });
 
+  it("creates the delivery dead after the handler's maxAttempts fan-out attempts", async () => {
+    const { base, processor, errors } = await setup(
+      () => ({}),
+      {
+        E: {
+          other: async () => {},
+          h: {
+            retry: { maxAttempts: 2 },
+            priority: () => {
+              throw new Error("bad priority");
+            },
+            handler: async () => {},
+          },
+        },
+      },
+      { leaseMs: 50 },
+    );
+    // The first attempt leaves the event unfanned; the second, after its lease, fans it out
+    await waitFor(() => base.getDeliveries().length === 2);
+    await waitFor(() =>
+      base.getDeliveries().some((d) => d.status === "completed"),
+    );
+    await processor.stop();
+    const byHandler = Object.fromEntries(
+      base.getDeliveries().map((d) => [d.handler, d]),
+    );
+    expect(byHandler.other.status).toBe("completed");
+    expect(byHandler.h).toMatchObject({
+      status: "dead",
+      attempts: 0,
+      last_error: { message: "bad priority" },
+    });
+    expect(
+      errors.filter(
+        (e) => (e as { error?: Error }).error?.message === "bad priority",
+      ),
+    ).toHaveLength(2);
+  });
+
   it("marks a claimed delivery without its event dead and keeps running", async () => {
     let orphaned = false;
     const { base, processor, errors } = await setup(

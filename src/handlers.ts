@@ -28,7 +28,11 @@ export type TxOBBackoffContext<TEvent> = {
 };
 
 export type TxOBRetryConfig<TEvent> = {
-  /** Total attempts before the delivery is marked dead. Default: 5. */
+  /**
+   * Total attempts before the delivery is marked dead. Default: 5. Also the number of fan-out
+   * attempts after which a delivery whose priority, concurrency key or defer can't be computed
+   * is created dead, so it doesn't hold up the event's other handlers.
+   */
   maxAttempts?: number;
   /** Delay before the next attempt, in ms or as a date. Default: exponential, 1s doubling up to 60s. */
   backoff?: (ctx: TxOBBackoffContext<TEvent>) => number | Date;
@@ -46,6 +50,7 @@ export type TxOBConcurrencyConfig<TEvent> = {
    * when the event is fanned out, so deliveries for different keys never block each other.
    */
   perKey?: {
+    /** `null` or `undefined` means no key: the delivery isn't limited per key. */
     key: (event: TEvent) => string | null | undefined;
     limit: number;
   };

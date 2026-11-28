@@ -284,11 +284,13 @@ RETURNING e.id, e.type, e.data, e.correlation_id, e.created_at, e.defer_until, e
       await db.query(
         `
 WITH inserted AS (
-  INSERT INTO ${deliveries} (event_id, event_type, handler, priority, concurrency_key, run_after)
-  SELECT event_id, event_type, handler, priority, concurrency_key, COALESCE(run_after::timestamptz, now())
+  INSERT INTO ${deliveries} (event_id, event_type, handler, priority, concurrency_key, run_after, status, last_error, completed_at)
+  SELECT event_id, event_type, handler, priority, concurrency_key, COALESCE(run_after::timestamptz, now()),
+    -- a delivery whose settings couldn't be computed is created dead
+    CASE WHEN error IS NULL THEN 'pending' ELSE 'dead' END, error::jsonb, CASE WHEN error IS NOT NULL THEN now() END
   -- run_after as text: postgres.js (under Drizzle) can't encode timestamptz[] parameters
-  FROM unnest($1::text[], $2::text[], $3::text[], $4::int[], $5::text[], $6::text[])
-    AS n (event_id, event_type, handler, priority, concurrency_key, run_after)
+  FROM unnest($1::text[], $2::text[], $3::text[], $4::int[], $5::text[], $6::text[], $8::text[])
+    AS n (event_id, event_type, handler, priority, concurrency_key, run_after, error)
   ON CONFLICT (event_id, handler) DO NOTHING
 )
 UPDATE ${events} SET fanned_out_at = now(), fanout_lease_token = NULL
@@ -301,6 +303,7 @@ WHERE id = ANY($7::text[])`,
           newDeliveries.map((d) => d.concurrency_key),
           newDeliveries.map((d) => d.run_after?.toISOString() ?? null),
           event_ids,
+          newDeliveries.map((d) => (d.error ? JSON.stringify(d.error) : null)),
         ],
       );
     },

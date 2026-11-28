@@ -655,6 +655,52 @@ export const runStoreContract = <TTx>(
         expect(claimed.map((d) => d.handler)).toEqual(["later"]);
       });
 
+      it("creates deliveries that carry an error dead, and never claims them", async () => {
+        const [event] = await publishUsers(1);
+        await h.store.claimEventsForFanout({
+          types: ["UserCreated"],
+          limit: 10,
+          leaseMs: 5_000,
+        });
+        const delivery = (handler: string) => ({
+          event_id: event.id,
+          event_type: "UserCreated",
+          handler,
+          priority: 0,
+          concurrency_key: null,
+          run_after: null,
+        });
+        await h.store.completeFanout({
+          event_ids: [event.id],
+          deliveries: [
+            delivery("ok"),
+            {
+              ...delivery("broken"),
+              error: {
+                message: "bad key",
+                name: "Error",
+                timestamp: new Date().toISOString(),
+              },
+            },
+          ],
+        });
+        const claimed = await h.store.claimDeliveries({
+          slots: ["ok", "broken"].map((handler) => ({
+            event_type: "UserCreated",
+            handler,
+            limit: 10,
+          })),
+          limit: 10,
+          leaseMs: 5_000,
+        });
+        expect(claimed.map((d) => d.handler)).toEqual(["ok"]);
+        const broken = (await h.getDeliveries()).find(
+          (d) => d.handler === "broken",
+        );
+        expect(broken?.status).toBe("dead");
+        expect(JSON.stringify(broken)).toContain("bad key");
+      });
+
       it("fences writes with the lease token", async () => {
         const [event] = await publishUsers(1);
         await h.store.completeFanout({
@@ -1037,6 +1083,46 @@ export const runStoreContract = <TTx>(
           async () => (await deliveriesBy("completed")).length === 2,
         );
         expect(ran).toEqual([kept.id, later.id]);
+      });
+
+      it("creates a delivery dead once its concurrency key has failed for all its attempts, without holding up the other handlers", async () => {
+        const ran: string[] = [];
+        startProcessor({
+          handlerMap: {
+            ...baseHandlers,
+            OrderPlaced: {
+              email: async () => void ran.push("email"),
+              // undefined is no key, like null
+              optional: {
+                concurrency: { perKey: { key: () => undefined, limit: 1 } },
+                handler: async () => void ran.push("optional"),
+              },
+              broken: {
+                retry: { maxAttempts: 1 },
+                concurrency: {
+                  perKey: {
+                    key: () => {
+                      throw new Error("bad key");
+                    },
+                    limit: 1,
+                  },
+                },
+                handler: async () => void ran.push("broken"),
+              },
+            },
+          },
+        });
+        await h.transaction((tx) =>
+          outbox.publish(tx, "OrderPlaced", { orderId: "o1", accountId: "a1" }),
+        );
+        await waitFor(
+          async () => (await deliveriesBy("completed")).length === 2,
+        );
+        const dead = await deliveriesBy("dead");
+        expect(dead.map((d) => d.handler)).toEqual(["broken"]);
+        expect(JSON.stringify(dead[0])).toContain("bad key");
+        await delay(50);
+        expect(ran.sort()).toEqual(["email", "optional"]);
       });
 
       it("cancels the handler's signal after timeoutMs and lets the handler decide the outcome", async () => {

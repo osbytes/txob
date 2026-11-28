@@ -170,7 +170,8 @@ return out
 
 /**
  * ARGV: P, n, ...event ids (n), then per delivery: event_id, type, handler, priority,
- * concurrency key ('' for none, else '=' .. key), run_after ms ('' for now)
+ * concurrency key ('' for none, else '=' .. key), run_after ms ('' for now), error JSON ('' for
+ * none; otherwise the delivery is created dead)
  */
 export const completeFanoutScript = `${common}
 local now = now_ms()
@@ -178,7 +179,7 @@ local n = tonumber(ARGV[2])
 local created = 0
 local i = 3 + n
 while i <= #ARGV do
-  local eid, t, h, pr, ck, ra = ARGV[i], ARGV[i + 1], ARGV[i + 2], ARGV[i + 3], ARGV[i + 4], ARGV[i + 5]
+  local eid, t, h, pr, ck, ra, err = ARGV[i], ARGV[i + 1], ARGV[i + 2], ARGV[i + 3], ARGV[i + 4], ARGV[i + 5], ARGV[i + 6]
   local id = eid .. ':' .. h
   local dk = P .. 'd:' .. id
   if redis.call('EXISTS', dk) == 0 then
@@ -188,7 +189,10 @@ while i <= #ARGV do
     redis.call('ZADD', P .. 'deliveries', now, id)
     local run_after = now
     if ra ~= '' then run_after = tonumber(ra) end
-    if run_after > now then
+    if err ~= '' then
+      -- Its settings couldn't be computed: dead, and in no queue
+      redis.call('HSET', dk, 'status', 'dead', 'last_error', err, 'completed_at', now)
+    elseif run_after > now then
       -- Waits in the delayed queue until due, like a retry
       redis.call('HSET', dk, 'run_after', run_after)
       redis.call('ZADD', slot_key('delayed', t, h), run_after, id)
@@ -197,7 +201,7 @@ while i <= #ARGV do
     end
     created = created + 1
   end
-  i = i + 6
+  i = i + 7
 end
 for j = 3, 2 + n do
   local id = ARGV[j]

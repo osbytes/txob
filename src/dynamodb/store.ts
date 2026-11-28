@@ -668,7 +668,8 @@ export const createDynamoStore = (
         string,
         { d: TxOBNewDelivery; set: Set<number> }
       >();
-      for (const d of deliveries) {
+      // Dead deliveries are in no queue partition
+      for (const d of deliveries.filter((d) => !d.error)) {
         if (
           !Number.isInteger(d.priority) ||
           Math.abs(d.priority) > maxPriority
@@ -695,7 +696,7 @@ export const createDynamoStore = (
         ),
       );
       await Promise.all(
-        deliveries.map(async ({ run_after, ...d }) => {
+        deliveries.map(async ({ run_after, error, ...d }) => {
           const id = deliveryId(d);
           const runAfter = run_after?.getTime() ?? now;
           try {
@@ -705,12 +706,21 @@ export const createDynamoStore = (
                 Item: {
                   pk: `d#${id}`,
                   ...d,
-                  status: "pending",
                   attempts: 0,
                   run_after: runAfter,
                   created_at: now,
-                  queue_pk: queuePk(d.event_type, d.handler, d.priority),
-                  queue_sk: queueSk(runAfter, id),
+                  ...(error
+                    ? {
+                        // Its settings couldn't be computed: dead, and never claimed
+                        status: "dead",
+                        last_error: JSON.stringify(error),
+                        completed_at: now,
+                      }
+                    : {
+                        status: "pending",
+                        queue_pk: queuePk(d.event_type, d.handler, d.priority),
+                        queue_sk: queueSk(runAfter, id),
+                      }),
                 },
                 ConditionExpression: "attribute_not_exists(pk)",
               }),

@@ -45,6 +45,7 @@ import {
 import type {
   Logger,
   TxOBDelivery,
+  TxOBEvent,
   TxOBEventFromSchemas,
   TxOBEventSchemaMap,
   TxOBSerializedError,
@@ -93,6 +94,10 @@ export type CreateEventProcessorOpts<
    * Called in the same transaction that marks a delivery dead (max attempts reached,
    * unprocessable error, or invalid event data). If it throws, the delivery is left as is and
    * retried once its lease expires.
+   *
+   * Not called for deliveries that are dead before they are ever claimed: ones created dead at
+   * fan-out because their priority, concurrency key or defer couldn't be computed, and ones
+   * whose event was deleted while they were pending. Those are logged as errors.
    */
   onDeliveryDead?: (
     ctx: TxOBDeliveryDeadContext<TEventSchemas, TTx>,
@@ -483,49 +488,58 @@ export class EventProcessor<
     let firstDue: Date | null = null;
     for (const event of events) {
       try {
+        const failed: { handler: CompiledHandler; error: unknown }[] = [];
         const eventDeliveries = (this.handlers.get(event.type) ?? []).map(
           (handler): TxOBNewDelivery => {
-            const priority = handler.priority(event);
-            if (
-              !Number.isInteger(priority) ||
-              Math.abs(priority) > maxPriority
-            ) {
-              throw new Error(
-                `${event.type}.${handler.name}: priority must be a 32-bit integer, got ${priority}`,
-              );
+            try {
+              return this.computeDelivery(event, handler);
+            } catch (error) {
+              failed.push({ handler, error });
+              // Only created once the event's fan-out attempts are used up, see below
+              return {
+                event_id: event.id,
+                event_type: event.type,
+                handler: handler.name,
+                priority: 0,
+                concurrency_key: null,
+                run_after: null,
+                error: serializeError(error),
+              };
             }
-            const key = handler.perKey ? handler.perKey.key(event) : null;
-            if (key !== null && typeof key !== "string") {
-              throw new Error(
-                `${event.type}.${handler.name}: concurrency key must be a string or null, got ${typeof key}`,
-              );
-            }
-            // The publisher's request wins over the handler's default
-            const run_after =
-              event.defer_until ??
-              resolveDefer(
-                normalizeDefer(
-                  handler.defer(event),
-                  `${event.type}.${handler.name}.defer`,
-                ),
-                event,
-              );
-            if (
-              run_after !== null &&
-              (firstDue === null || run_after < firstDue)
-            ) {
-              firstDue = run_after;
-            }
-            return {
-              event_id: event.id,
-              event_type: event.type,
-              handler: handler.name,
-              priority,
-              concurrency_key: key,
-              run_after,
-            };
           },
         );
+        if (failed.length > 0) {
+          // Each fan-out attempt counts against the failing handlers' retry.maxAttempts. Until
+          // they're used up the event is left unfanned and retried when its lease expires;
+          // after that its other handlers get their deliveries and the failing ones are
+          // created dead.
+          const exhausted = failed.every(
+            ({ handler }) => event.fanout_attempts >= handler.maxAttempts,
+          );
+          for (const { handler, error } of failed) {
+            this.opts.logger?.error(
+              {
+                eventId: event.id,
+                type: event.type,
+                handler: handler.name,
+                fanoutAttempts: event.fanout_attempts,
+                error,
+              },
+              exhausted
+                ? "error computing delivery (invalid priority, concurrency key or defer); delivery dead"
+                : "error computing deliveries for event (invalid priority, concurrency key or defer)",
+            );
+          }
+          if (!exhausted) continue;
+        }
+        for (const { run_after } of eventDeliveries) {
+          if (
+            run_after !== null &&
+            (firstDue === null || run_after < firstDue)
+          ) {
+            firstDue = run_after;
+          }
+        }
         eventIds.push(event.id);
         deliveries.push(...eventDeliveries);
       } catch (error) {
@@ -538,7 +552,7 @@ export class EventProcessor<
             fanoutAttempts: event.fanout_attempts,
             error,
           },
-          "error computing deliveries for event (invalid priority, concurrency key or defer)",
+          "error fanning out event",
         );
       }
     }
@@ -555,6 +569,11 @@ export class EventProcessor<
         {},
         eventIds.length,
       );
+      for (const delivery of deliveries) {
+        if (delivery.error) {
+          this.recordDelivery(delivery, TxOBTelemetryDeliveryOutcome.Dead);
+        }
+      }
       // Deferred deliveries don't trigger a wakeup when they become due
       if (firstDue !== null) this.scheduleTick(firstDue);
     }
@@ -566,6 +585,44 @@ export class EventProcessor<
       "fanned out events",
     );
     return events.length >= this.opts.fanoutBatchSize;
+  }
+
+  /** Resolves a handler's priority, concurrency key and defer for an event. */
+  private computeDelivery(
+    event: TxOBEvent,
+    handler: CompiledHandler,
+  ): TxOBNewDelivery {
+    const priority = handler.priority(event);
+    if (!Number.isInteger(priority) || Math.abs(priority) > maxPriority) {
+      throw new Error(
+        `${event.type}.${handler.name}: priority must be a 32-bit integer, got ${priority}`,
+      );
+    }
+    // undefined means no key, like null (the key function's type allows both)
+    const key = handler.perKey ? (handler.perKey.key(event) ?? null) : null;
+    if (key !== null && typeof key !== "string") {
+      throw new Error(
+        `${event.type}.${handler.name}: concurrency key must be a string, null or undefined, got ${typeof key}`,
+      );
+    }
+    // The publisher's request wins over the handler's default
+    const run_after =
+      event.defer_until ??
+      resolveDefer(
+        normalizeDefer(
+          handler.defer(event),
+          `${event.type}.${handler.name}.defer`,
+        ),
+        event,
+      );
+    return {
+      event_id: event.id,
+      event_type: event.type,
+      handler: handler.name,
+      priority,
+      concurrency_key: key,
+      run_after,
+    };
   }
 
   private async claimDeliveries(
@@ -954,7 +1011,7 @@ export class EventProcessor<
   }
 
   private recordDelivery(
-    delivery: TxOBDelivery,
+    delivery: Pick<TxOBDelivery, "event_type" | "handler">,
     outcome: (typeof TxOBTelemetryDeliveryOutcome)[keyof typeof TxOBTelemetryDeliveryOutcome],
     startedAt?: number,
   ): void {
