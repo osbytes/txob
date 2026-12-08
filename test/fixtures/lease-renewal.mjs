@@ -1,6 +1,11 @@
-// Lease renewer for the worker-renewer tests. Runs in the worker thread, so it shares nothing with
+// Lease renewal module for the worker tests. Runs in the worker thread, so it shares nothing with
 // the test but what `options` carries: a SharedArrayBuffer it counts renewals in.
-export const createLeaseRenewer = ({ renewals, lose = false }) => {
+export const createLeaseRenewer = async ({
+  renewals,
+  lose = false,
+  fail = false,
+}) => {
+  if (fail) throw new Error("connection refused");
   const count = new Int32Array(renewals);
   return {
     extendLeases: async (leases) => {

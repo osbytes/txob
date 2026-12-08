@@ -109,7 +109,7 @@ export class TxOBTimeoutError extends Error {
  *
  * The usual cause is a handler that blocks the event loop for longer than `leaseMs` (e.g. a long
  * synchronous computation), which keeps the processor's renewal timer from running. Renew leases
- * from a worker thread (the processor's `leaseRenewer` option) or make the handler yield.
+ * from a worker thread (the processor's `leaseRenewal`, on by default) or make the handler yield.
  */
 export class TxOBLeaseLostError extends Error {
   /** How long the handler had been running when its result was discarded, if known. */
@@ -123,7 +123,7 @@ export class TxOBLeaseLostError extends Error {
     const lease =
       opts.leaseMs !== undefined ? ` (leaseMs: ${opts.leaseMs})` : "";
     super(
-      `delivery lease lost${ran}${lease}; the attempt's result was discarded. If the handler blocks the event loop, renew leases from a worker thread with the processor's leaseRenewer option`,
+      `delivery lease lost${ran}${lease}; the attempt's result was discarded. If the handler blocks the event loop, keep the processor's leaseRenewal set to "worker" with a store that supports it`,
     );
     // The abort reason has been named this since before the class was exported
     this.name = "LeaseLostError";

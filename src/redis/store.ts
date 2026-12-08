@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { jsonRoundTrip } from "../json.js";
 import type { TxOBStore } from "../store.js";
 import type { TxOBDelivery, TxOBEvent } from "../types.js";
+import { siblingModule } from "../lease-renewal.js";
+import { redisConnection, type RedisLeaseRenewalConfig } from "./connection.js";
 import {
   createRedisDriver,
   createScriptRunner,
@@ -31,6 +33,12 @@ export type CreateRedisStoreOpts<TClient extends RedisClientLike> =
   RedisKeyOpts & {
     /** An ioredis/iovalkey client, or a connected node-redis client. */
     client: TClient;
+    /**
+     * Connection settings for the lease renewal worker (see the processor's `leaseRenewal`), which
+     * opens a connection of its own. By default they are read from `client`; set this when they
+     * can't be or should differ. `false` renews leases on the main thread.
+     */
+    leaseRenewal?: RedisLeaseRenewalConfig | false;
   };
 
 /** The client's MULTI, which `outbox.publish` adds the event to. */
@@ -293,6 +301,17 @@ export const createRedisStore = <TClient extends RedisClientLike>(
         ...deliveries.flatMap((d) => [deliveryId(d), d.lease_token]),
       ]);
       return lost.map((i) => deliveries[i]);
+    },
+
+    workerLeaseRenewal: () => {
+      if (opts.leaseRenewal === false) return undefined;
+      const module = siblingModule("./lease-worker.js");
+      if (!module) {
+        return "txob's lease worker module wasn't found next to its Redis store (is txob bundled?)";
+      }
+      const connection = redisConnection(opts.client, opts.leaseRenewal);
+      if (typeof connection === "string") return connection;
+      return { module, options: { prefix: opts.prefix, connection } };
     },
 
     releaseDeliveries: async (deliveries) => {

@@ -1,59 +1,15 @@
-import { isAbsolute, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { existsSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { MessagePort, Worker as WorkerThread } from "node:worker_threads";
+import type { TxOBWorkerLeaseRenewal } from "./store.js";
 import type { Logger, TxOBDelivery } from "./types.js";
 
-/** A delivery's lease, as a lease renewer sees it: the delivery without its event. */
-export type TxOBLeaseRef = Omit<TxOBDelivery, "event">;
-
-/**
- * Renews delivery leases from a worker thread. Built by the module named in
- * `TxOBLeaseRenewerSpec`, inside the worker, so it needs its own connection to the store.
- */
-export interface TxOBLeaseRenewer {
-  /**
-   * Extend the leases by `leaseMs`, fenced by each lease token, like `TxOBStore.extendLeases`.
-   * Returns the leases that were lost. A store's own `extendLeases` fits when it only reads the
-   * delivery's key and lease token, as all of txob's stores do.
-   */
-  extendLeases(
-    leases: TxOBLeaseRef[],
-    opts: { leaseMs: number },
-  ): Promise<TxOBLeaseRef[]>;
-  /** Called when the processor stops, e.g. to close the renewer's connection. */
-  close?(): Promise<void> | void;
-}
-
-/**
- * Where the worker thread finds its lease renewer. Everything here crosses to the worker with
- * the structured clone algorithm, so `options` must be plain data (no functions or clients).
- *
- * The module must export a factory, `createLeaseRenewer` unless `export` says otherwise,
- * that takes `options` and returns (or resolves to) a `TxOBLeaseRenewer`:
- *
- * ```typescript
- * // lease-renewer.mjs
- * export const createLeaseRenewer = async ({ url }) => {
- *   const store = createMyStore(await connect(url));
- *   return { extendLeases: store.extendLeases, close: () => store.disconnect() };
- * };
- * ```
- */
-export type TxOBLeaseRenewerSpec = {
-  /**
-   * The module to import in the worker: a `file:` URL, an absolute path, a path relative to the
-   * working directory, or a package specifier (resolved from the working directory).
-   */
-  module: string | URL;
-  /** Named export of the factory. Default: `createLeaseRenewer`. */
-  export?: string;
-  /** Passed to the factory. Must be structured-cloneable. */
-  options?: unknown;
-};
+/** A delivery's lease, as the renewal worker sees it: the delivery without its event. */
+export type LeaseRef = Omit<TxOBDelivery, "event">;
 
 export type LeaseEntry = {
   key: string;
-  ref: TxOBLeaseRef;
+  ref: LeaseRef;
   /** When the lease runs out unless renewed (ms, local clock). */
   expiresAt: number;
 };
@@ -73,19 +29,63 @@ export const leaseKey = (
   lease: Pick<TxOBDelivery, "event_id" | "handler" | "lease_token">,
 ): string => `${lease.event_id}:${lease.handler}|${lease.lease_token}`;
 
-export const toLeaseRef = ({ event: _, ...ref }: TxOBDelivery): TxOBLeaseRef =>
-  ref;
+export const toLeaseRef = ({ event: _, ...ref }: TxOBDelivery): LeaseRef => ref;
 
-const resolveModule = (module: string | URL): string => {
-  if (module instanceof URL) return module.href;
-  if (/^[a-z][a-z0-9+.-]*:/i.test(module) && !isAbsolute(module)) {
-    return module; // file:, data:, node: ...
+/**
+ * The file of the function that called the caller of `callerFileUrl`, as a `file:` URL. Works in
+ * the ESM and CommonJS builds alike (`import.meta.url` doesn't compile to CommonJS).
+ */
+const callerFileUrl = (): string | undefined => {
+  const original = Error.prepareStackTrace;
+  try {
+    Error.prepareStackTrace = (_, callSites) => callSites;
+    const callSites = new Error().stack as unknown as NodeJS.CallSite[];
+    const file = callSites[2]?.getFileName();
+    if (!file) return undefined;
+    return file.startsWith("file:") ? file : pathToFileURL(file).href;
+  } catch {
+    return undefined;
+  } finally {
+    Error.prepareStackTrace = original;
   }
-  if (isAbsolute(module)) return pathToFileURL(module).href;
-  if (module.startsWith("./") || module.startsWith("../")) {
-    return pathToFileURL(resolve(module)).href;
+};
+
+/**
+ * URL of a module next to the calling module, for a store's `workerLeaseRenewal`: e.g.
+ * `siblingModule("./lease-worker.js")` from `pg/store.ts` gives `.../pg/lease-worker.js`. When
+ * running from TypeScript source (tests), gives the `.ts` file. `undefined` if it can't be found,
+ * e.g. when the app is bundled.
+ */
+export const siblingModule = (relative: string): string | undefined => {
+  const base = callerFileUrl();
+  if (!base) return undefined;
+  const url = new URL(relative, base);
+  if (existsSync(fileURLToPath(url))) return url.href;
+  const ts = new URL(relative.replace(/\.js$/, ".ts"), base);
+  return existsSync(fileURLToPath(ts)) ? ts.href : undefined;
+};
+
+/**
+ * A copy of `value` that survives the structured clone into a worker: plain objects, arrays,
+ * primitives, Dates and byte arrays. Functions, symbols and other class instances are dropped.
+ */
+export const plainData = (value: unknown, depth = 0): unknown => {
+  if (value === null || typeof value !== "object") {
+    return typeof value === "function" || typeof value === "symbol"
+      ? undefined
+      : value;
   }
-  return module;
+  if (depth > 8) return undefined;
+  if (value instanceof Date || ArrayBuffer.isView(value)) return value;
+  if (Array.isArray(value)) return value.map((v) => plainData(v, depth + 1));
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [key, v] of Object.entries(value)) {
+    const copied = plainData(v, depth + 1);
+    if (copied !== undefined) out[key] = copied;
+  }
+  return out;
 };
 
 /**
@@ -177,15 +177,19 @@ parentPort.on("message", (msg) => {
 });
 
 (async () => {
+  if (spec.module.endsWith(".ts")) {
+    // Running from TypeScript source (txob's own tests): resolve its ".js" imports to ".ts"
+    const hook = "export async function resolve(s, c, next) { try { return await next(s, c); } catch (e) { if (e && e.code === 'ERR_MODULE_NOT_FOUND' && /^(\\.|file:)/.test(s) && s.endsWith('.js')) return next(s.slice(0, -3) + '.ts', c); throw e; } }";
+    require("node:module").register("data:text/javascript," + encodeURIComponent(hook));
+  }
   const mod = await import(spec.module);
-  const name = spec.export || "createLeaseRenewer";
-  const factory = mod[name] !== undefined ? mod[name] : mod.default && mod.default[name];
+  const factory = mod.createLeaseRenewer;
   if (typeof factory !== "function") {
-    throw new Error("lease renewer module " + spec.module + " has no '" + name + "' function export");
+    throw new Error("lease renewal module " + spec.module + " has no createLeaseRenewer export");
   }
   renewer = await factory(spec.options);
   if (!renewer || typeof renewer.extendLeases !== "function") {
-    throw new Error("lease renewer factory '" + name + "' did not return an object with extendLeases");
+    throw new Error("createLeaseRenewer in " + spec.module + " did not return an object with extendLeases");
   }
   if (stopping) {
     // Stopped while loading: stop() found no renewer to close
@@ -203,7 +207,7 @@ parentPort.on("message", (msg) => {
 `;
 
 export type WorkerLeaseRenewerOpts = {
-  spec: TxOBLeaseRenewerSpec;
+  spec: TxOBWorkerLeaseRenewal;
   leaseMs: number;
   intervalMs: number;
   logger?: Logger;
@@ -240,7 +244,11 @@ export class WorkerLeaseRenewer {
     "starting";
   private closed?: () => void;
 
-  constructor(private readonly opts: WorkerLeaseRenewerOpts) {}
+  private readonly opts: WorkerLeaseRenewerOpts;
+
+  constructor(opts: WorkerLeaseRenewerOpts) {
+    this.opts = opts;
+  }
 
   /** Starts the worker. Never throws: failures are reported through `onFailed`. */
   async start(): Promise<void> {
@@ -262,8 +270,7 @@ export class WorkerLeaseRenewer {
         name: "txob-lease-renewer",
         workerData: {
           spec: {
-            module: resolveModule(this.opts.spec.module),
-            export: this.opts.spec.export,
+            module: this.opts.spec.module,
             options: this.opts.spec.options,
           },
           leaseMs: this.opts.leaseMs,
@@ -273,6 +280,9 @@ export class WorkerLeaseRenewer {
         transferList: [port2],
       });
       this.worker = worker;
+      // Never what keeps the process alive: the processor's polling loop does that while it runs
+      worker.unref();
+      port1.unref();
       worker.on("error", (error) => this.fail(error));
       worker.on("exit", (code) => {
         // Drain what it said before exiting (e.g. its init error)
@@ -281,7 +291,7 @@ export class WorkerLeaseRenewer {
           this.closed?.();
           return;
         }
-        this.fail(new Error(`lease renewer worker exited with code ${code}`));
+        this.fail(new Error(`lease renewal worker exited with code ${code}`));
       });
       for (const msg of this.pending) worker.postMessage(msg);
       this.pending = [];
@@ -363,7 +373,7 @@ export class WorkerLeaseRenewer {
       case "ready":
         if (this.state !== "starting") return;
         this.state = "running";
-        this.opts.logger?.debug("lease renewer worker started");
+        this.opts.logger?.debug("lease renewal worker started");
         this.opts.onReady();
         return;
       case "init-error":

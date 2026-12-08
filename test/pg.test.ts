@@ -6,7 +6,6 @@ import {
   createPgWakeupEmitter,
   getMigrationSql,
   migrate,
-  pgLeaseRenewer,
 } from "../src/pg/index.js";
 import { createEventProcessor, createOutbox } from "../src/index.js";
 import { runStoreContract } from "./contract.js";
@@ -218,15 +217,7 @@ describe.skipIf(!connectionString)("postgres", () => {
         handlerMap: { E: { h: { handler, retry: { maxAttempts: 1 } } } },
         leaseMs: 1_000,
         pollingIntervalMs: 20,
-        leaseRenewer: opts.worker
-          ? pgLeaseRenewer({
-              connectionString,
-              tablePrefix,
-              // The source module (run with Node's type stripping); apps use the default,
-              // txob/pg/lease-renewer
-              module: new URL("../src/pg/lease-renewer.ts", import.meta.url),
-            })
-          : undefined,
+        leaseRenewal: opts.worker ? "worker" : "main-thread",
         logger: {
           debug: (ctx: unknown, msg?: unknown) => logs.push(msg ?? ctx),
           info: () => {},
@@ -237,7 +228,7 @@ describe.skipIf(!connectionString)("postgres", () => {
       try {
         processor.start();
         if (opts.worker) {
-          await waitFor(() => logs.includes("lease renewer worker started"), {
+          await waitFor(() => logs.includes("lease renewal worker started"), {
             timeoutMs: 10_000,
           });
         }
@@ -271,13 +262,13 @@ describe.skipIf(!connectionString)("postgres", () => {
       );
     }, 30_000);
 
-    it("complete on their first attempt with the worker lease renewer", async () => {
+    it("complete on their first attempt with leases renewed from a worker (the default)", async () => {
       const { rows, logs } = await run({ worker: true });
       expect(rows).toMatchObject([
         { status: "completed", attempts: 1, last_error: null },
       ]);
       expect(logs).not.toContain(
-        "lease renewer worker failed; renewing leases on the main thread",
+        "lease renewal worker failed; renewing leases on the main thread",
       );
     }, 30_000);
   });

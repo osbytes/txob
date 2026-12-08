@@ -26,6 +26,8 @@ export const kyselyAdapter = <DB>(
   queryIn: async (trx, text, values) =>
     (await trx.executeQuery(CompiledQuery.raw(text, values))).rows as any[],
   transaction: (fn) => db.transaction().execute(fn),
+  leaseRenewalConnection: () =>
+    "Kysely keeps its connection settings private; pass leaseRenewal: { connectionString } (or pg.Pool settings) to createPgStore",
 });
 
 /**

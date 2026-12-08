@@ -21,12 +21,7 @@ import {
   type TxOBBoundPublish,
   type TxOBPublish,
 } from "./outbox.js";
-import {
-  leaseKey,
-  toLeaseRef,
-  WorkerLeaseRenewer,
-  type TxOBLeaseRenewerSpec,
-} from "./lease-renewer.js";
+import { leaseKey, toLeaseRef, WorkerLeaseRenewer } from "./lease-renewal.js";
 import { sleep } from "./sleep.js";
 import {
   deliveryKey,
@@ -89,15 +84,18 @@ export type CreateEventProcessorOpts<
   /** Lease duration for claimed events and deliveries. Leases are renewed while work is in progress. Default: 30s. */
   leaseMs?: number;
   /**
-   * Renew delivery leases from a worker thread instead of a timer on the main thread, so they
-   * stay renewed while a handler blocks the event loop (e.g. a long synchronous computation).
-   * The worker loads the given module and builds its own renewer, with its own connection to
-   * the store; see `TxOBLeaseRenewerSpec`. For Postgres use `pgLeaseRenewer` from `txob/pg`.
+   * Where leases of running deliveries are renewed. Default: `"worker"`.
    *
-   * Until the worker is ready, and if it fails or exits, leases are renewed on the main thread
-   * (and the failure is logged). Default: renew on the main thread.
+   * - `"worker"`: from a worker thread with its own connection to the store, so leases stay
+   *   renewed while a handler blocks the event loop (e.g. a long synchronous computation). The
+   *   built-in stores recreate their connection in the worker from the client they were given
+   *   (see each store's `leaseRenewal` option). Until the worker is ready, and if it can't
+   *   start or exits, leases are renewed on the main thread; failures are logged. Stores that
+   *   don't support it (the memory store, custom stores without `workerLeaseRenewal`) renew on
+   *   the main thread.
+   * - `"main-thread"`: on a timer on the main thread, which a blocked event loop delays.
    */
-  leaseRenewer?: TxOBLeaseRenewerSpec;
+  leaseRenewal?: "worker" | "main-thread";
   /** Maximum events fanned out per poll. Default: 100. */
   fanoutBatchSize?: number;
   /** Poll interval. Wakeup signals trigger polls in between. Default: 5s. */
@@ -200,11 +198,12 @@ export class EventProcessor<
       | "fanoutBatchSize"
       | "pollingIntervalMs"
       | "wakeupThrottleMs"
+      | "leaseRenewal"
     >
   > &
     Pick<
       CreateEventProcessorOpts<TEventSchemas, TTx>,
-      "logger" | "onDeliveryDead" | "wakeupEmitter" | "leaseRenewer"
+      "logger" | "onDeliveryDead" | "wakeupEmitter"
     >;
 
   private state: "stopped" | "started" | "stopping" = "stopped";
@@ -249,6 +248,7 @@ export class EventProcessor<
       fanoutBatchSize: 100,
       pollingIntervalMs: 5_000,
       wakeupThrottleMs: 100,
+      leaseRenewal: "worker",
       ...rest,
     };
     if (!Number.isInteger(this.opts.concurrency) || this.opts.concurrency < 1) {
@@ -256,6 +256,13 @@ export class EventProcessor<
     }
     if (!(this.opts.leaseMs > 0)) {
       throw new Error("leaseMs must be a positive number");
+    }
+    this.opts.leaseRenewal ??= "worker";
+    if (
+      this.opts.leaseRenewal !== "worker" &&
+      this.opts.leaseRenewal !== "main-thread"
+    ) {
+      throw new Error(`leaseRenewal must be "worker" or "main-thread"`);
     }
   }
 
@@ -347,7 +354,7 @@ export class EventProcessor<
     const signal = this.abortController.signal;
 
     this.startHeartbeat();
-    if (this.opts.leaseRenewer) this.startWorkerRenewer(this.opts.leaseRenewer);
+    if (this.opts.leaseRenewal === "worker") void this.startWorkerRenewer();
 
     this.throttledTick = throttle(this.opts.wakeupThrottleMs, () =>
       this.requestTick(),
@@ -1135,7 +1142,24 @@ export class EventProcessor<
    * Hands lease renewal to a worker thread once it is ready. The main-thread heartbeat keeps
    * renewing until then, and takes over again if the worker fails.
    */
-  private startWorkerRenewer(spec: TxOBLeaseRenewerSpec): void {
+  private async startWorkerRenewer(): Promise<void> {
+    const started = this.abortController.signal;
+    let spec: Awaited<ReturnType<NonNullable<TxOBStore["workerLeaseRenewal"]>>>;
+    try {
+      spec = await this.store.workerLeaseRenewal?.();
+    } catch (error) {
+      spec = `error describing the store's connection: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    // Stopped (or restarted) meanwhile
+    if (started.aborted || this.state !== "started") return;
+    if (spec === undefined) return;
+    if (typeof spec === "string") {
+      this.opts.logger?.warn(
+        { reason: spec },
+        "can't renew leases from a worker thread; renewing them on the main thread",
+      );
+      return;
+    }
     const renewer: WorkerLeaseRenewer = new WorkerLeaseRenewer({
       spec,
       leaseMs: this.opts.leaseMs,
@@ -1173,7 +1197,7 @@ export class EventProcessor<
         this.renewer = undefined;
         this.opts.logger?.error(
           { error },
-          "lease renewer worker failed; renewing leases on the main thread",
+          "lease renewal worker failed; renewing leases on the main thread",
         );
         if (this.state !== "stopped") this.startHeartbeat();
       },

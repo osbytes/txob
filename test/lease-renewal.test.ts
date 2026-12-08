@@ -3,13 +3,13 @@ import {
   createEventProcessor,
   type TxOBBackoffContext,
   type TxOBHandlerDefaults,
-  type TxOBLeaseRenewerSpec,
+  type TxOBWorkerLeaseRenewal,
 } from "../src/index.js";
 import { createMemoryStore } from "../src/memory/index.js";
 import { createOutbox } from "../src/outbox.js";
 import { busyWait, delay, schema, waitFor } from "./helpers.js";
 
-const fixture = new URL("./fixtures/lease-renewer.mjs", import.meta.url);
+const fixture = new URL("./fixtures/lease-renewal.mjs", import.meta.url).href;
 
 describe("worker lease renewer", () => {
   const eventSchemas = { E: schema<{ k: string }>() };
@@ -17,13 +17,21 @@ describe("worker lease renewer", () => {
   const setup = async (
     handler: () => Promise<void>,
     opts: {
-      leaseRenewer?: TxOBLeaseRenewerSpec;
+      /** What the store's `workerLeaseRenewal` returns. */
+      renewal?: TxOBWorkerLeaseRenewal | string;
+      leaseRenewal?: "worker" | "main-thread";
       leaseMs?: number;
       handlerDefaults?: TxOBHandlerDefaults;
       maxAttempts?: number;
     } = {},
   ) => {
     const store = createMemoryStore();
+    let described = 0;
+    // The memory store can't be shared with a worker; stand in for a store that can
+    const workerLeaseRenewal = () => {
+      described++;
+      return opts.renewal;
+    };
     const logs: { level: string; msg: unknown; ctx: unknown }[] = [];
     const log =
       (level: string) =>
@@ -31,7 +39,7 @@ describe("worker lease renewer", () => {
         logs.push({ level, ctx, msg: msg ?? ctx });
       };
     const processor = createEventProcessor({
-      store,
+      store: { ...store, workerLeaseRenewal },
       eventSchemas,
       handlerMap: {
         E: {
@@ -43,7 +51,7 @@ describe("worker lease renewer", () => {
       handlerDefaults: opts.handlerDefaults,
       pollingIntervalMs: 10,
       leaseMs: opts.leaseMs ?? 300,
-      leaseRenewer: opts.leaseRenewer,
+      leaseRenewal: opts.leaseRenewal,
       logger: {
         debug: log("debug"),
         info: log("info"),
@@ -56,7 +64,7 @@ describe("worker lease renewer", () => {
       store.transaction((tx) =>
         createOutbox({ eventSchemas, store }).publish(tx, "E", { k: "a" }),
       );
-    return { store, processor, logs, publish };
+    return { store, processor, logs, publish, described: () => described };
   };
 
   it("renews from the worker while a handler blocks the event loop", async () => {
@@ -71,11 +79,11 @@ describe("worker lease renewer", () => {
       },
       {
         leaseMs: 300,
-        leaseRenewer: { module: fixture, options: { renewals } },
+        renewal: { module: fixture, options: { renewals } },
       },
     );
     await waitFor(() =>
-      logs.some((l) => l.msg === "lease renewer worker started"),
+      logs.some((l) => l.msg === "lease renewal worker started"),
     );
     await publish();
     await waitFor(() =>
@@ -101,11 +109,11 @@ describe("worker lease renewer", () => {
       },
       {
         leaseMs: 300,
-        leaseRenewer: { module: fixture, options: { renewals, lose: true } },
+        renewal: { module: fixture, options: { renewals, lose: true } },
       },
     );
     await waitFor(() =>
-      logs.some((l) => l.msg === "lease renewer worker started"),
+      logs.some((l) => l.msg === "lease renewal worker started"),
     );
     await publish();
     await waitFor(() =>
@@ -128,19 +136,21 @@ describe("worker lease renewer", () => {
     );
   });
 
-  it("falls back to renewing on the main thread when the worker can't start", async () => {
+  const fellBack = (logs: { msg: unknown }[]) =>
+    logs.some(
+      (l) =>
+        l.msg ===
+        "lease renewal worker failed; renewing leases on the main thread",
+    );
+
+  it("falls back to renewing on the main thread when the worker module is missing", async () => {
     const { store, processor, logs, publish } = await setup(async () => {}, {
-      leaseRenewer: {
-        module: new URL("./fixtures/missing.mjs", import.meta.url),
+      renewal: {
+        module: new URL("./fixtures/missing.mjs", import.meta.url).href,
+        options: {},
       },
     });
-    await waitFor(() =>
-      logs.some(
-        (l) =>
-          l.msg ===
-          "lease renewer worker failed; renewing leases on the main thread",
-      ),
-    );
+    await waitFor(() => fellBack(logs));
     await publish();
     await waitFor(() =>
       store.getDeliveries().some((d) => d.status === "completed"),
@@ -148,22 +158,66 @@ describe("worker lease renewer", () => {
     await processor.stop();
   });
 
-  it("falls back when the module has no renewer factory", async () => {
+  it("falls back when the module has no createLeaseRenewer", async () => {
     const { processor, logs } = await setup(async () => {}, {
-      leaseRenewer: { module: fixture, export: "nope" },
+      renewal: {
+        module: new URL("./fixtures/no-renewer.mjs", import.meta.url).href,
+        options: {},
+      },
+    });
+    await waitFor(() => fellBack(logs));
+    await processor.stop();
+    const failure = logs.find((l) => l.level === "error")!;
+    expect((failure.ctx as { error: Error }).error.message).toContain(
+      "has no createLeaseRenewer export",
+    );
+  });
+
+  it("falls back when the worker can't connect", async () => {
+    const { processor, logs } = await setup(async () => {}, {
+      renewal: {
+        module: fixture,
+        options: { renewals: new SharedArrayBuffer(8), fail: true },
+      },
+    });
+    await waitFor(() => fellBack(logs));
+    await processor.stop();
+    const failure = logs.find((l) => l.level === "error")!;
+    expect((failure.ctx as { error: Error }).error.message).toBe(
+      "connection refused",
+    );
+  });
+
+  it("warns and renews on the main thread when the store can't be recreated in a worker", async () => {
+    const { store, processor, logs, publish } = await setup(async () => {}, {
+      renewal: "the client doesn't expose its settings",
     });
     await waitFor(() =>
       logs.some(
         (l) =>
+          l.level === "warn" &&
           l.msg ===
-          "lease renewer worker failed; renewing leases on the main thread",
+            "can't renew leases from a worker thread; renewing them on the main thread",
       ),
     );
-    await processor.stop();
-    const failure = logs.find((l) => l.level === "error")!;
-    expect((failure.ctx as { error: Error }).error.message).toContain(
-      "has no 'nope' function export",
+    expect(logs.find((l) => l.level === "warn")!.ctx).toEqual({
+      reason: "the client doesn't expose its settings",
+    });
+    await publish();
+    await waitFor(() =>
+      store.getDeliveries().some((d) => d.status === "completed"),
     );
+    await processor.stop();
+  });
+
+  it('doesn\'t start a worker with leaseRenewal: "main-thread"', async () => {
+    const { processor, described } = await setup(async () => {}, {
+      renewal: { module: fixture, options: {} },
+      leaseRenewal: "main-thread",
+    });
+    await delay(50);
+    await processor.stop();
+    expect(described()).toBe(0);
   });
 
   it("records why an attempt was discarded when the main-thread timer lets the lease lapse", async () => {
@@ -194,7 +248,7 @@ describe("worker lease renewer", () => {
       },
       {
         leaseMs: 150,
-        leaseRenewer: {
+        renewal: {
           module: fixture,
           options: { renewals: new SharedArrayBuffer(8), lose: true },
         },

@@ -4,6 +4,7 @@ import type {
   MigrationInterface,
   QueryRunner,
 } from "typeorm";
+import { typeormConnection } from "./connection.js";
 import {
   getDropStatements,
   getTableStatements,
@@ -39,6 +40,7 @@ export const typeormAdapter = (
     return run(manager.queryRunner, text, values);
   },
   transaction: (fn) => dataSource.transaction((manager) => fn(manager)),
+  leaseRenewalConnection: () => typeormConnection(dataSource),
 });
 
 /**

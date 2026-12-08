@@ -1,3 +1,4 @@
+import { prismaConnection } from "./connection.js";
 import type { PgAdapter } from "./store.js";
 
 type PrismaQueryable = {
@@ -39,4 +40,5 @@ export const prismaAdapter = <TClient extends PrismaClientLike>(
   queryIn: (tx, text, values) =>
     (tx as unknown as PrismaQueryable).$queryRawUnsafe<any[]>(text, ...values),
   transaction: (fn) => prisma.$transaction(fn, opts.transactionOptions),
+  leaseRenewalConnection: () => prismaConnection(prisma),
 });

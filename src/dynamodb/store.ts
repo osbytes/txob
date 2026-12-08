@@ -23,6 +23,11 @@ import {
   type TxOBStore,
 } from "../store.js";
 import type { TxOBDelivery, TxOBEvent, TxOBSerializedError } from "../types.js";
+import { plainData, siblingModule } from "../lease-renewal.js";
+import {
+  dynamoConnection,
+  type DynamoLeaseRenewalConfig,
+} from "./connection.js";
 import {
   defaultTableName,
   fanoutIndex,
@@ -41,6 +46,12 @@ export type DynamoTransactItems = NonNullable<
 
 export type CreateDynamoStoreOpts = DynamoTableOpts & {
   client: DynamoDBClient | DynamoDBDocumentClient;
+  /**
+   * Connection settings for the lease renewal worker (see the processor's `leaseRenewal`), which
+   * opens a connection of its own. By default they are read from `client`'s config (region, endpoint, and credentials unless they expire); set this when they
+   * can't be or should differ. `false` renews leases on the main thread.
+   */
+  leaseRenewal?: DynamoLeaseRenewalConfig | false;
 };
 
 type Item = Record<string, any>;
@@ -941,6 +952,19 @@ export const createDynamoStore = (
         }),
       ]);
       return deliveries.filter((d) => lost.includes(d));
+    },
+
+    workerLeaseRenewal: async () => {
+      if (opts.leaseRenewal === false) return undefined;
+      const module = siblingModule("./lease-worker.js");
+      if (!module) {
+        return "txob's lease worker module wasn't found next to its DynamoDB store (is txob bundled?)";
+      }
+      const connection = opts.leaseRenewal
+        ? (plainData(opts.leaseRenewal) as DynamoLeaseRenewalConfig)
+        : await dynamoConnection(opts.client);
+      if (typeof connection === "string") return connection;
+      return { module, options: { tableName: opts.tableName, connection } };
     },
 
     releaseDeliveries: async (deliveries) => {

@@ -6,8 +6,3 @@ export * from "./store.js";
 export * from "./types.js";
 export * from "./error.js";
 export * from "./telemetry.js";
-export type {
-  TxOBLeaseRef,
-  TxOBLeaseRenewer,
-  TxOBLeaseRenewerSpec,
-} from "./lease-renewer.js";
