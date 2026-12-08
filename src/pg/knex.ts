@@ -1,4 +1,5 @@
 import type { Knex } from "knex";
+import { knexConnection } from "./connection.js";
 import { splitPlaceholders, toArrayLiteral } from "./params.js";
 import {
   getDropStatements,
@@ -35,6 +36,7 @@ export const knexAdapter = (knex: Knex): PgAdapter<Knex.Transaction> => ({
   query: (text, values) => run(knex, text, values),
   queryIn: (trx, text, values) => run(trx, text, values),
   transaction: (fn) => knex.transaction((trx) => fn(trx)),
+  leaseRenewalConnection: () => knexConnection(knex),
 });
 
 /**

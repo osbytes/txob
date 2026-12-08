@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import type { Sql, TransactionSql } from "postgres";
 import type { WakeupEmitter } from "../types.js";
+import { postgresJsConnection } from "./connection.js";
 import { defaultChannel } from "./schema.js";
 import type { PgAdapter } from "./store.js";
 
@@ -16,6 +17,7 @@ export const postgresAdapter = <TTypes extends Record<string, unknown>>(
     ...(await tx.unsafe(text, values as any[])),
   ],
   transaction: async (fn) => (await sql.begin((tx) => fn(tx))) as any,
+  leaseRenewalConnection: () => postgresJsConnection(sql),
 });
 
 /**

@@ -200,6 +200,7 @@ describe("EventProcessor with a faulty store", () => {
   it("aborts the handler and discards its result when the lease is lost", async () => {
     let abortReason: unknown;
     const writes: number[] = [];
+    const failures: { attempt: number; name?: string }[] = [];
     const { processor } = await setup(
       (s) => ({
         // Every renewal reports the lease as lost
@@ -209,7 +210,10 @@ describe("EventProcessor with a faulty store", () => {
           return s.completeDelivery(delivery);
         },
         failDelivery: async (delivery, failure, opts) => {
-          writes.push(delivery.attempts);
+          failures.push({
+            attempt: delivery.attempts,
+            name: failure.error.name,
+          });
           return s.failDelivery(delivery, failure, opts);
         },
       }),
@@ -230,8 +234,12 @@ describe("EventProcessor with a faulty store", () => {
     await delay(20);
     await processor.stop();
     expect((abortReason as Error).name).toBe("LeaseLostError");
-    // The first attempt finished after losing its lease, so its result was never written
+    // The first attempt finished after losing its lease, so its result was never written; the
+    // only write it makes records why it was discarded
     expect(writes).not.toContain(1);
+    expect(failures.filter((f) => f.attempt === 1)).toEqual([
+      { attempt: 1, name: "LeaseLostError" },
+    ]);
   });
 
   it("logs and keeps running when renewing leases fails", async () => {

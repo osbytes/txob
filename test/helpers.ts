@@ -95,3 +95,11 @@ export const createDynamoTestClient = () =>
     region: "local",
     credentials: { accessKeyId: "local", secretAccessKey: "local" },
   });
+
+/** Blocks the event loop, like a long synchronous computation in a handler. */
+export const busyWait = (ms: number) => {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    // spin
+  }
+};

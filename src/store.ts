@@ -44,6 +44,21 @@ export type TxOBDeliveryFailure = {
   run_after: Date | null;
 };
 
+/**
+ * How a worker thread renews a store's leases on a connection of its own, so leases stay renewed
+ * while a handler blocks the main thread. See `TxOBStore.workerLeaseRenewal`.
+ */
+export type TxOBWorkerLeaseRenewal = {
+  /**
+   * `file:` URL of the module the worker imports. It exports `createLeaseRenewer(options)`,
+   * which connects and returns (or resolves to) `{ extendLeases, close? }`, with `extendLeases`
+   * as in `TxOBStore` (it is given deliveries without their `event`).
+   */
+  module: string;
+  /** Passed to `createLeaseRenewer`. Crosses to the worker by structured clone: plain data only. */
+  options: unknown;
+};
+
 export type TxOBStoreOpts = {
   signal?: AbortSignal;
 };
@@ -120,6 +135,18 @@ export interface TxOBStore<TTx = unknown> {
     deliveries: TxOBDelivery[],
     opts: TxOBStoreOpts & { leaseMs: number },
   ): Promise<TxOBDelivery[]>;
+
+  /**
+   * Optional. How to renew this store's leases from a worker thread, which the processor does by
+   * default (its `leaseRenewal` option). Return a string to say why this store's connection
+   * can't be recreated in a worker (logged as a warning), or leave it out: leases are then
+   * renewed on the main thread. The built-in stores, except the memory store, implement it.
+   */
+  workerLeaseRenewal?():
+    | TxOBWorkerLeaseRenewal
+    | string
+    | undefined
+    | Promise<TxOBWorkerLeaseRenewal | string | undefined>;
 
   /** Give back claimed deliveries that were never attempted (e.g. on shutdown). */
   releaseDeliveries(

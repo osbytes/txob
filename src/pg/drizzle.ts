@@ -11,6 +11,7 @@ import {
   timestamp,
   uuid,
 } from "drizzle-orm/pg-core";
+import { drizzleConnection } from "./connection.js";
 import { splitPlaceholders } from "./params.js";
 import type { PgTableOpts } from "./schema.js";
 import type { PgAdapter } from "./store.js";
@@ -49,6 +50,7 @@ export const drizzleAdapter = <TDb extends DrizzleDatabase>(
   queryIn: async (tx, text, values) =>
     rowsOf(await tx.execute(toSql(text, values))),
   transaction: (fn) => db.transaction(fn),
+  leaseRenewalConnection: () => drizzleConnection(db),
 });
 
 /**

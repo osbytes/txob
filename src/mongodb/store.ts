@@ -14,6 +14,8 @@ import {
   type TxOBStore,
 } from "../store.js";
 import type { TxOBDelivery, TxOBEvent, TxOBSerializedError } from "../types.js";
+import { siblingModule } from "../lease-renewal.js";
+import { mongoConnection, type MongoLeaseRenewalConfig } from "./connection.js";
 
 export type MongoCollectionOpts = {
   /** Database for txob's collections. */
@@ -24,6 +26,12 @@ export type MongoCollectionOpts = {
 
 export type CreateMongoStoreOpts = MongoCollectionOpts & {
   client: MongoClient;
+  /**
+   * Connection settings for the lease renewal worker (see the processor's `leaseRenewal`), which
+   * opens a connection of its own. By default they are read from `client`; set this when they
+   * can't be or should differ. `false` renews leases on the main thread.
+   */
+  leaseRenewal?: MongoLeaseRenewalConfig | false;
 };
 
 type EventDoc = {
@@ -564,6 +572,25 @@ export const createMongoStore = (
         );
       }
       return lost;
+    },
+
+    workerLeaseRenewal: () => {
+      if (opts.leaseRenewal === false) return undefined;
+      const module = siblingModule("./lease-worker.js");
+      if (!module) {
+        return "txob's lease worker module wasn't found next to its MongoDB store (is txob bundled?)";
+      }
+      const connection = opts.leaseRenewal ?? mongoConnection(client);
+      if (typeof connection === "string") return connection;
+      return {
+        module,
+        options: {
+          db: opts.db,
+          collectionPrefix: opts.collectionPrefix,
+          url: connection.url,
+          options: connection.options,
+        },
+      };
     },
 
     releaseDeliveries: async (items) => {

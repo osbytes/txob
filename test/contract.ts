@@ -12,6 +12,7 @@ import {
   type WakeupEmitter,
 } from "../src/index.js";
 import {
+  busyWait,
   centsSchema,
   coercedDateSchema,
   dateSchema,
@@ -288,6 +289,61 @@ export const runStoreContract = <TTx>(
     });
 
     describe("leases", () => {
+      it("stay renewed from a worker thread while a handler blocks the event loop", async (ctx) => {
+        if (!h.store.workerLeaseRenewal) return ctx.skip();
+        const logs: { level: string; msg: unknown; ctx: unknown }[] = [];
+        const log =
+          (level: string) =>
+          (c: unknown, msg?: unknown): void => {
+            logs.push({ level, ctx: c, msg: msg ?? c });
+          };
+        startProcessor({
+          leaseMs: 600,
+          logger: {
+            debug: log("debug"),
+            info: log("info"),
+            warn: log("warn"),
+            error: log("error"),
+          },
+          handlerMap: {
+            ...baseHandlers,
+            UserCreated: {
+              block: {
+                // Longer than the lease, then awaits like a database write would, which lets
+                // a main-thread renewal timer find the lease expired
+                handler: async () => {
+                  busyWait(1_500);
+                  await delay(20);
+                },
+                retry: { maxAttempts: 1 },
+              },
+            },
+          },
+        });
+        await waitFor(
+          () =>
+            logs.some(
+              (l) =>
+                l.msg === "lease renewal worker started" ||
+                l.level === "warn" ||
+                l.level === "error",
+            ),
+          { timeoutMs: 15_000 },
+        );
+        expect(
+          logs.filter((l) => l.level !== "debug" && l.level !== "info"),
+        ).toEqual([]);
+        await publishUsers(1);
+        await waitFor(
+          async () =>
+            (await h.getDeliveries()).some((d) => d.status !== "pending"),
+          { timeoutMs: 15_000 },
+        );
+        expect(await h.getDeliveries()).toMatchObject([
+          { handler: "block", status: "completed", attempts: 1 },
+        ]);
+      }, 30_000);
+
       it("hides claimed events from other fan-out claims until the lease expires", async () => {
         await publishUsers(3);
         const types = ["UserCreated"];

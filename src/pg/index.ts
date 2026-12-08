@@ -21,3 +21,7 @@ export {
   createPgWakeupEmitter,
   type CreatePgWakeupEmitterOpts,
 } from "./wakeup.js";
+export type {
+  PgLeaseRenewalConfig,
+  PgLeaseRenewalConnection,
+} from "./connection.js";

@@ -1,4 +1,5 @@
 import type { QueryInterface, Sequelize, Transaction } from "sequelize";
+import { sequelizeConnection } from "./connection.js";
 import {
   getDropStatements,
   getTableStatements,
@@ -31,6 +32,7 @@ export const sequelizeAdapter = (
   query: (text, values) => run(sequelize, text, values),
   queryIn: (t, text, values) => run(sequelize, text, values, t),
   transaction: (fn) => sequelize.transaction((t) => fn(t)),
+  leaseRenewalConnection: () => sequelizeConnection(sequelize),
 });
 
 // sequelize-cli passes the QueryInterface; Umzug passes `{ context }`

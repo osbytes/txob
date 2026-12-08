@@ -1,6 +1,12 @@
 import { jsonRoundTrip } from "../json.js";
 import type { TxOBFanoutEvent, TxOBStore } from "../store.js";
 import type { TxOBDelivery, TxOBEvent } from "../types.js";
+import { plainData, siblingModule } from "../lease-renewal.js";
+import {
+  pgPoolConnection,
+  type PgLeaseRenewalConfig,
+  type PgLeaseRenewalConnection,
+} from "./connection.js";
 import { resolveNames, type PgTableOpts } from "./schema.js";
 
 /**
@@ -37,22 +43,42 @@ export interface PgAdapter<TTx> {
   queryIn(tx: TTx, text: string, values: unknown[]): Promise<any[]>;
   /** Runs `fn` in a new transaction: commits if it resolves, rolls back if it throws. */
   transaction<T>(fn: (tx: TTx) => Promise<T>): Promise<T>;
+  /**
+   * Optional. The connection settings behind this adapter, so the processor's lease renewal
+   * worker can open a connection of its own; a string says why they aren't available. The
+   * built-in adapters read them from the client they wrap (except Kysely, which keeps them
+   * private).
+   */
+  leaseRenewalConnection?(): PgLeaseRenewalConnection | string;
 }
 
-export type CreatePgStoreOpts = PgTableOpts & {
+type PgLeaseRenewalOpts = {
   /**
-   * Used for claims and updates. Transactions (only needed when `onDeliveryDead` is set)
-   * check out a dedicated connection.
+   * Connection settings for the lease renewal worker (see the processor's `leaseRenewal`), which
+   * opens one connection of its own. By default they are read from `pool` or the adapter's
+   * client; set this when they can't be (Kysely) or should differ. `false` renews leases on the
+   * main thread.
    */
-  pool: PgPool;
+  leaseRenewal?: PgLeaseRenewalConfig | false;
 };
 
-export type CreatePgStoreAdapterOpts<TTx> = PgTableOpts & {
-  adapter: PgAdapter<TTx>;
-};
+export type CreatePgStoreOpts = PgTableOpts &
+  PgLeaseRenewalOpts & {
+    /**
+     * Used for claims and updates. Transactions (only needed when `onDeliveryDead` is set)
+     * check out a dedicated connection.
+     */
+    pool: PgPool;
+  };
+
+export type CreatePgStoreAdapterOpts<TTx> = PgTableOpts &
+  PgLeaseRenewalOpts & {
+    adapter: PgAdapter<TTx>;
+  };
 
 /** Adapter for `pg` (or any driver with the same `Pool` shape). */
 export const pgPoolAdapter = (pool: PgPool): PgAdapter<PgQuerier> => ({
+  leaseRenewalConnection: () => pgPoolConnection(pool),
   query: async (text, values) => (await pool.query(text, values)).rows,
   queryIn: async (tx, text, values) => (await tx.query(text, values)).rows,
   transaction: async (fn) => {
@@ -436,6 +462,30 @@ RETURNING d.lease_token`,
         rows.map((r: { lease_token: string }) => r.lease_token),
       );
       return items.filter((d) => !extended.has(d.lease_token));
+    },
+
+    workerLeaseRenewal: () => {
+      if (opts.leaseRenewal === false) return undefined;
+      const module = siblingModule("./lease-worker.js");
+      if (!module) {
+        return "txob's lease worker module wasn't found next to its Postgres store (is txob bundled?)";
+      }
+      const connection: PgLeaseRenewalConnection | string = opts.leaseRenewal
+        ? {
+            driver: "auto",
+            config: plainData(opts.leaseRenewal) as Record<string, unknown>,
+          }
+        : (db.leaseRenewalConnection?.() ??
+          "the PgAdapter doesn't implement leaseRenewalConnection; pass leaseRenewal: { connectionString } to createPgStore");
+      if (typeof connection === "string") return connection;
+      return {
+        module,
+        options: {
+          schema: opts.schema,
+          tablePrefix: opts.tablePrefix,
+          connection,
+        },
+      };
     },
 
     releaseDeliveries: async (items) => {

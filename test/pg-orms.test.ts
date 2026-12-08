@@ -58,6 +58,8 @@ type OrmCase<TTx> = {
   /** Opens the ORM, creates txob's tables with its migration tooling, returns an adapter. */
   open(names: Isolated): Promise<{
     adapter: PgAdapter<TTx>;
+    /** Lease renewal settings, for adapters whose own can't be read (Kysely). */
+    leaseRenewal?: { connectionString?: string };
     close(): Promise<void>;
     createWakeupEmitter?: () => ReturnType<typeof createPgWakeupEmitter>;
   }>;
@@ -91,7 +93,11 @@ const cases: OrmCase<any>[] = [
         }),
       });
       await kyselyMigration(names).up(db);
-      return { adapter: kyselyAdapter(db), close: () => db.destroy() };
+      return {
+        adapter: kyselyAdapter(db),
+        leaseRenewal: { connectionString },
+        close: () => db.destroy(),
+      };
     },
   },
   {
@@ -184,10 +190,12 @@ describe.skipIf(!connectionString)("postgres ORM adapters", () => {
     describe(orm.name, () => {
       runStoreContract(orm.name, async () => {
         const names = isolated();
-        const { adapter, close, createWakeupEmitter } = await orm.open(names);
+        const { adapter, close, createWakeupEmitter, leaseRenewal } =
+          await orm.open(names);
         const store = createPgStore({
           adapter,
           tablePrefix: names.tablePrefix,
+          leaseRenewal,
         });
         return {
           store,
@@ -216,6 +224,37 @@ describe.skipIf(!connectionString)("postgres ORM adapters", () => {
       });
     });
   }
+
+  it("asks for lease renewal settings with Kysely, which keeps its own private", async () => {
+    const db = new Kysely<any>({
+      dialect: new PostgresDialect({
+        pool: new pg.Pool({ connectionString }),
+      }),
+    });
+    try {
+      const store = createPgStore({ adapter: kyselyAdapter(db) });
+      expect(await store.workerLeaseRenewal?.()).toMatch(
+        /pass leaseRenewal: \{ connectionString \}/,
+      );
+      const configured = createPgStore({
+        adapter: kyselyAdapter(db),
+        leaseRenewal: { connectionString },
+      });
+      expect(await configured.workerLeaseRenewal?.()).toMatchObject({
+        options: {
+          connection: { driver: "auto", config: { connectionString } },
+        },
+      });
+      expect(
+        await createPgStore({
+          adapter: kyselyAdapter(db),
+          leaseRenewal: false,
+        }).workerLeaseRenewal?.(),
+      ).toBeUndefined();
+    } finally {
+      await db.destroy();
+    }
+  });
 
   it("sends awkward array values through Knex intact", async () => {
     const db = knex({ client: "pg", connection: connectionString });

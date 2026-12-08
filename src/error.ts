@@ -103,7 +103,36 @@ export class TxOBTimeoutError extends Error {
   }
 }
 
+/**
+ * Recorded on a delivery whose attempt lost its lease while the handler ran, so its result was
+ * discarded. Also the reason the handler's `signal` is aborted with when the lease is lost.
+ *
+ * The usual cause is a handler that blocks the event loop for longer than `leaseMs` (e.g. a long
+ * synchronous computation), which keeps the processor's renewal timer from running. Renew leases
+ * from a worker thread (the processor's `leaseRenewal`, on by default) or make the handler yield.
+ */
+export class TxOBLeaseLostError extends Error {
+  /** How long the handler had been running when its result was discarded, if known. */
+  handlerDurationMs?: number;
+
+  constructor(opts: { handlerDurationMs?: number; leaseMs?: number } = {}) {
+    const ran =
+      opts.handlerDurationMs !== undefined
+        ? ` after the handler ran for ${opts.handlerDurationMs}ms`
+        : "";
+    const lease =
+      opts.leaseMs !== undefined ? ` (leaseMs: ${opts.leaseMs})` : "";
+    super(
+      `delivery lease lost${ran}${lease}; the attempt's result was discarded. If the handler blocks the event loop, keep the processor's leaseRenewal set to "worker" with a store that supports it`,
+    );
+    // The abort reason has been named this since before the class was exported
+    this.name = "LeaseLostError";
+    this.handlerDurationMs = opts.handlerDurationMs;
+  }
+}
+
 brand(TxOBError, "TxOBError");
+brand(TxOBLeaseLostError, "TxOBLeaseLostError");
 brand(ErrorUnprocessableEventHandler, "ErrorUnprocessableEventHandler");
 brand(TxOBValidationError, "TxOBValidationError");
 brand(TxOBTimeoutError, "TxOBTimeoutError");
