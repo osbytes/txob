@@ -1,5 +1,11 @@
 # txob
 
+## 0.8.1
+
+### Patch Changes
+
+- [#106](https://github.com/osbytes/txob/pull/106) [`6004f07`](https://github.com/osbytes/txob/commit/6004f07db392434abde2801034e323cf2f89eb1b) Thanks [@dillonstreator](https://github.com/dillonstreator)! - Fix deferred and backed-off deliveries occasionally waiting a full polling interval: when the due-time timer fired a moment before the delivery's `run_after`, the poll found nothing due. The timer now re-arms until the delivery is due.
+
 ## 0.8.0
 
 ### Minor Changes
