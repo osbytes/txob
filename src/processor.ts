@@ -953,13 +953,21 @@ export class EventProcessor<
       // Record why the attempt failed. Fenced by the lease token, so this only lands if no
       // other attempt has claimed the delivery since (e.g. the lease expired while this
       // processor's event loop was blocked); otherwise the next attempt owns the delivery.
-      const recorded = dead
-        ? await this.markDead(delivery, event, leaseError)
-        : await this.store.failDelivery(delivery, {
-            error: serializeError(leaseError),
-            run_after: new Date(),
-          });
-      if (recorded && dead) return TxOBTelemetryDeliveryOutcome.Dead;
+      if (dead) {
+        return (await this.markDead(delivery, event, leaseError))
+          ? TxOBTelemetryDeliveryOutcome.Dead
+          : TxOBTelemetryDeliveryOutcome.LeaseLost;
+      }
+      // Retried with the handler's backoff, like any failed attempt
+      const runAfter = this.retryAt(delivery, handler, event, leaseError);
+      if (
+        await this.store.failDelivery(delivery, {
+          error: serializeError(leaseError),
+          run_after: runAfter,
+        })
+      ) {
+        this.scheduleTick(runAfter);
+      }
       return TxOBTelemetryDeliveryOutcome.LeaseLost;
     }
 
@@ -999,22 +1007,7 @@ export class EventProcessor<
         : TxOBTelemetryDeliveryOutcome.LeaseLost;
     }
 
-    const backoff = handler.backoff({
-      attempt: delivery.attempts,
-      error: handlerError,
-      event: event ?? delivery.event,
-      handler: delivery.handler,
-    });
-    let runAfter =
-      backoff instanceof Date ? backoff : new Date(Date.now() + backoff);
-    if (
-      handlerError instanceof TxOBError &&
-      handlerError.backoffUntil &&
-      handlerError.backoffUntil > runAfter
-    ) {
-      runAfter = handlerError.backoffUntil;
-    }
-
+    const runAfter = this.retryAt(delivery, handler, event, handlerError);
     const ok = await this.store.failDelivery(delivery, {
       error: serializeError(handlerError),
       run_after: runAfter,
@@ -1023,6 +1016,31 @@ export class EventProcessor<
     return ok
       ? TxOBTelemetryDeliveryOutcome.Retry
       : TxOBTelemetryDeliveryOutcome.LeaseLost;
+  }
+
+  /** When to retry a failed attempt: the handler's backoff, or the error's `backoffUntil` if later. */
+  private retryAt(
+    delivery: TxOBDelivery,
+    handler: CompiledHandler,
+    event: TxOBEventFromSchemas<TEventSchemas> | undefined,
+    error: unknown,
+  ): Date {
+    const backoff = handler.backoff({
+      attempt: delivery.attempts,
+      error,
+      event: event ?? delivery.event,
+      handler: delivery.handler,
+    });
+    let runAfter =
+      backoff instanceof Date ? backoff : new Date(Date.now() + backoff);
+    if (
+      error instanceof TxOBError &&
+      error.backoffUntil &&
+      error.backoffUntil > runAfter
+    ) {
+      runAfter = error.backoffUntil;
+    }
+    return runAfter;
   }
 
   /** Marks the delivery dead (fenced by its lease), calling `onDeliveryDead` in the same transaction. */

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   createEventProcessor,
+  type TxOBBackoffContext,
+  type TxOBHandlerDefaults,
   type TxOBLeaseRenewerSpec,
 } from "../src/index.js";
 import { createMemoryStore } from "../src/memory/index.js";
@@ -14,7 +16,12 @@ describe("worker lease renewer", () => {
 
   const setup = async (
     handler: () => Promise<void>,
-    opts: { leaseRenewer?: TxOBLeaseRenewerSpec; leaseMs?: number } = {},
+    opts: {
+      leaseRenewer?: TxOBLeaseRenewerSpec;
+      leaseMs?: number;
+      handlerDefaults?: TxOBHandlerDefaults;
+      maxAttempts?: number;
+    } = {},
   ) => {
     const store = createMemoryStore();
     const logs: { level: string; msg: unknown; ctx: unknown }[] = [];
@@ -26,7 +33,14 @@ describe("worker lease renewer", () => {
     const processor = createEventProcessor({
       store,
       eventSchemas,
-      handlerMap: { E: { h: { handler, retry: { maxAttempts: 1 } } } },
+      handlerMap: {
+        E: {
+          h: opts.handlerDefaults
+            ? handler
+            : { handler, retry: { maxAttempts: opts.maxAttempts ?? 1 } },
+        },
+      },
+      handlerDefaults: opts.handlerDefaults,
       pollingIntervalMs: 10,
       leaseMs: opts.leaseMs ?? 300,
       leaseRenewer: opts.leaseRenewer,
@@ -168,5 +182,48 @@ describe("worker lease renewer", () => {
     expect(delivery.last_error?.message).toMatch(
       /lease lost after the handler ran for \d+ms/,
     );
+  });
+  it("counts lease-lost attempts against handlerDefaults.retry and retries them with its backoff", async () => {
+    const backoffs: { attempt: number; error?: string }[] = [];
+    let attempts = 0;
+    const { store, processor, publish } = await setup(
+      async () => {
+        attempts++;
+        // Every attempt is lost: the renewer reports the lease gone while the handler blocks
+        busyWait(300);
+      },
+      {
+        leaseMs: 150,
+        leaseRenewer: {
+          module: fixture,
+          options: { renewals: new SharedArrayBuffer(8), lose: true },
+        },
+        handlerDefaults: {
+          retry: {
+            maxAttempts: 3,
+            backoff: ({ attempt, error }: TxOBBackoffContext<unknown>) => {
+              backoffs.push({ attempt, error: (error as Error).name });
+              return 1;
+            },
+          },
+        },
+      },
+    );
+    await publish();
+    await waitFor(
+      () => store.getDeliveries().some((d) => d.status === "dead"),
+      {
+        timeoutMs: 10_000,
+      },
+    );
+    await processor.stop();
+    expect(attempts).toBe(3);
+    expect(store.getDeliveries()).toMatchObject([
+      { status: "dead", attempts: 3, last_error: { name: "LeaseLostError" } },
+    ]);
+    expect(backoffs).toEqual([
+      { attempt: 1, error: "LeaseLostError" },
+      { attempt: 2, error: "LeaseLostError" },
+    ]);
   });
 });
