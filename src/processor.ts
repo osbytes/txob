@@ -1100,6 +1100,13 @@ export class EventProcessor<
     const timer = setTimeout(
       () => {
         this.timers.delete(timer);
+        // Timers run off libuv's cached monotonic clock and can fire a little before `at` by
+        // Date.now(), which the stores compare run_after against: a poll then would find
+        // nothing due and the delivery would wait for the next interval
+        if (Date.now() < at.getTime()) {
+          this.scheduleTick(at);
+          return;
+        }
         this.requestTick();
       },
       Math.max(delayMs, 0),

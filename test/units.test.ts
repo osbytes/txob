@@ -486,7 +486,40 @@ describe("EventProcessor with a faulty store", () => {
     await processor.stop();
     expect(ran[0] - publishedAt).toBeGreaterThanOrEqual(290);
     expect(ran[0] - publishedAt).toBeLessThan(3_000);
-  });
+  }, 10_000);
+
+  it("runs a deferred delivery when its due-time timer fires early", async () => {
+    // Node's timers can fire slightly before the due time by Date.now(); exaggerate it
+    const realSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = ((fn: () => void, ms?: number) =>
+      realSetTimeout(
+        fn,
+        ms !== undefined && ms >= 200 && ms < 60_000 ? ms - 50 : ms,
+      )) as typeof setTimeout;
+    const ran: number[] = [];
+    const base = createMemoryStore();
+    const processor = createEventProcessor({
+      store: base,
+      eventSchemas,
+      handlerMap: { E: { h: async () => void ran.push(Date.now()) } },
+      pollingIntervalMs: 60_000,
+      wakeupEmitter: base.wakeupEmitter,
+      logger: silentLogger,
+    });
+    try {
+      processor.start();
+      const outbox = createOutbox({ eventSchemas, store: base });
+      const publishedAt = Date.now();
+      await base.transaction((tx) =>
+        outbox.publish(tx, "E", { k: "d" }, { defer: { delayMs: 300 } }),
+      );
+      await waitFor(() => ran.length === 1, { timeoutMs: 5_000 });
+      expect(ran[0] - publishedAt).toBeGreaterThanOrEqual(290);
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      await processor.stop();
+    }
+  }, 10_000);
 
   it("aborts handlers whose lease could not be renewed before it expired", async () => {
     let abortReason: unknown;
