@@ -1,6 +1,7 @@
 import { jsonRoundTrip } from "../json.js";
 import type { TxOBFanoutEvent, TxOBStore } from "../store.js";
 import type { TxOBDelivery, TxOBEvent } from "../types.js";
+import { pgExtendLeasesSql } from "./lease-renewer.js";
 import { resolveNames, type PgTableOpts } from "./schema.js";
 
 /**
@@ -157,6 +158,7 @@ export function createPgStore<TTx>(
     "adapter" in opts ? opts.adapter : pgPoolAdapter(opts.pool)
   ) as PgAdapter<TTx>;
   const { events, deliveries, rateLimitClaims } = resolveNames(opts);
+  const extendLeasesSql = pgExtendLeasesSql(deliveries);
 
   const leaseKeys = (items: TxOBDelivery[]) => [
     items.map((d) => d.event_id),
@@ -423,14 +425,10 @@ RETURNING 1`,
     },
 
     extendLeases: async (items, { leaseMs }) => {
-      const rows = await db.query(
-        `
-UPDATE ${deliveries} d SET run_after = now() + ${ms("$4")}
-FROM unnest($1::text[], $2::text[], $3::uuid[]) AS l (event_id, handler, lease_token)
-WHERE d.event_id = l.event_id AND d.handler = l.handler AND d.lease_token = l.lease_token
-RETURNING d.lease_token`,
-        [...leaseKeys(items), leaseMs],
-      );
+      const rows = await db.query(extendLeasesSql, [
+        ...leaseKeys(items),
+        leaseMs,
+      ]);
       // Match on the token: a stale and a current lease can share the same delivery key
       const extended = new Set(
         rows.map((r: { lease_token: string }) => r.lease_token),

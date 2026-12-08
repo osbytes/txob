@@ -130,6 +130,16 @@
         "default": "./dist/cjs/pg/typeorm.js"
       }
     },
+    "./pg/lease-renewer": {
+      "import": {
+        "types": "./dist/pg/lease-renewer.d.ts",
+        "default": "./dist/pg/lease-renewer.js"
+      },
+      "require": {
+        "types": "./dist/cjs/pg/lease-renewer.d.ts",
+        "default": "./dist/cjs/pg/lease-renewer.js"
+      }
+    },
     "./mongodb": {
       "import": {
         "types": "./dist/mongodb/index.d.ts",

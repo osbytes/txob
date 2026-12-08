@@ -215,7 +215,7 @@ publish(tx) ──► txob_events ──fan-out──► txob_deliveries ──c
 1. **Publish.** `outbox.publish(tx, ...)` inserts one row into `txob_events` inside your transaction. Publishing doesn't need to know which handlers exist.
 2. **Fan-out.** A processor leases unfanned events of the types it handles and, in a single statement, creates one **delivery** per handler registered **in that processor** and marks the events fanned out. Each event is fanned out once, so which handlers it reaches is decided then (see [Changing handlers](#changing-handlers)). Fan-out is idempotent: deliveries are keyed by `(event_id, handler)`.
 3. **Claim.** The processor claims pending deliveries up to its free capacity, highest priority first, within each handler's concurrency, per-key concurrency and rate limits. Limits count deliveries leased by **all** processors, and claims for a limited handler are serialized in the store, so they hold however many processors run. Claiming sets a lease (`leaseMs`, default 30s) and a fresh lease token, then commits. No transaction is held while handlers run.
-4. **Run.** Claimed deliveries run immediately. Leases of in-flight deliveries are renewed every `leaseMs / 3`.
+4. **Run.** Claimed deliveries run immediately. Leases of in-flight deliveries are renewed every `leaseMs / 3`, by a timer on the main thread or, with [`leaseRenewer`](#handlers-that-block-the-event-loop), from a worker thread.
 5. **Record.** Success marks the delivery `completed`. Failure schedules a retry with backoff, or marks it `dead` after `maxAttempts` (or immediately for `ErrorUnprocessableEventHandler`). Every write to a delivery is conditional on its lease token, so a processor that lost its lease can't overwrite the work of the processor that took over. Fan-out isn't fenced the same way; it is idempotent instead: if two processors fan out the same event, the second one's deliveries are dropped as duplicates.
 
 If a processor crashes, its leases expire and other processors pick the work up. A claim counts as an attempt, so a handler that crashes the process can't loop forever: once its attempts are used up, the delivery is marked dead without running again.
@@ -339,12 +339,13 @@ processor.getConfig(); // effective settings per handler, after overrides
 
 ### Errors
 
-| Thrown                                                 | Result                                                         |
-| ------------------------------------------------------ | -------------------------------------------------------------- |
-| any error                                              | retry after `retry.backoff`, dead after `retry.maxAttempts`    |
-| `new TxOBError(msg, { backoffUntil })`                 | retry no earlier than `backoffUntil` (e.g. from `Retry-After`) |
-| `new ErrorUnprocessableEventHandler(error)`            | dead immediately; retrying won't help                          |
-| `signal.reason` after `timeoutMs` (`TxOBTimeoutError`) | retry                                                          |
+| Thrown                                                    | Result                                                         |
+| --------------------------------------------------------- | -------------------------------------------------------------- |
+| any error                                                 | retry after `retry.backoff`, dead after `retry.maxAttempts`    |
+| `new TxOBError(msg, { backoffUntil })`                    | retry no earlier than `backoffUntil` (e.g. from `Retry-After`) |
+| `new ErrorUnprocessableEventHandler(error)`               | dead immediately; retrying won't help                          |
+| `signal.reason` after `timeoutMs` (`TxOBTimeoutError`)    | retry                                                          |
+| `signal.reason` after losing the lease (`LeaseLostError`) | result discarded; the next attempt runs once the lease expires |
 
 Events whose stored data no longer passes their schema (for example, after a schema change) are marked dead without running the handler.
 
@@ -369,23 +370,65 @@ If the hook throws, the transaction rolls back and the delivery is retried after
 
 Like any transaction callback, the hook can run more than once: when the hook throws, when a MongoDB transaction hits a transient error, or when a Redis `WATCH` sees a concurrent change. Only one run commits, so keep side effects inside `tx` and `publish`.
 
+### Handlers that block the event loop
+
+Leases are renewed by a timer on the main thread. A handler that blocks the event loop for longer than `leaseMs` (a long synchronous computation, say) keeps that timer from running, so its lease expires mid-attempt: the delivery is reclaimed, the attempt's result is discarded, and after `retry.maxAttempts` such attempts the delivery is dead. The attempt records a `LeaseLostError` with how long the handler ran (exported as `TxOBLeaseLostError`), so the dead delivery's `last_error` says why.
+
+Rather than making such handlers yield, renew leases from a worker thread with `leaseRenewer`. The worker has its own connection to the store and keeps renewing while the main thread is blocked; a lease it does lose is noticed as soon as the handler returns. For Postgres:
+
+```typescript
+import { createPgStore, pgLeaseRenewer } from "txob/pg";
+
+const processor = createEventProcessor({
+  store: createPgStore({ adapter: drizzleAdapter(db) }),
+  // Same schema / tablePrefix as the store. Opens one connection, with the `pg` package.
+  leaseRenewer: pgLeaseRenewer({ connectionString: process.env.DATABASE_URL }),
+  // ...
+});
+```
+
+`pgLeaseRenewer` also takes `pool` (other `pg.Pool` options, e.g. `ssl`, as plain data). The worker loads `txob/pg/lease-renewer` resolved from the working directory; if txob isn't resolvable from there, pass `module: import.meta.resolve("txob/pg/lease-renewer")` (or `require.resolve(...)`).
+
+For another store, point `leaseRenewer` at a module of your own that exports `createLeaseRenewer(options)`, returning `{ extendLeases, close? }` (`TxOBLeaseRenewer`). It runs in the worker, so it creates its own client, and `options` must be plain data:
+
+```typescript
+// lease-renewer.mjs
+import { MongoClient } from "mongodb";
+import { createMongoStore } from "txob/mongodb";
+
+export const createLeaseRenewer = async ({ url }) => {
+  const client = await new MongoClient(url).connect();
+  const store = createMongoStore({ client });
+  return { extendLeases: store.extendLeases, close: () => client.close() };
+};
+
+// processor
+leaseRenewer: {
+  module: new URL("./lease-renewer.mjs", import.meta.url),
+  options: { url: process.env.MONGO_URL },
+},
+```
+
+Until the worker is ready, and if it fails to start or exits, leases are renewed on the main thread and the failure is logged. `stop()` closes the worker. Handlers that block the event loop still hold up everything else in the process (other handlers, polling, timeouts), so the worker keeps their leases but doesn't make them cheap.
+
 ## Processor Options
 
-| Option              | Default  | Description                                                            |
-| ------------------- | -------- | ---------------------------------------------------------------------- |
-| `store`             | required | Storage backend, e.g. `createPgStore({ pool })`                        |
-| `eventSchemas`      | required | Standard Schema per event type                                         |
-| `handlerMap`        | required | Handlers per event type                                                |
-| `handlerDefaults`   | `{}`     | Default `retry` and `timeoutMs` for all handlers                       |
-| `concurrency`       | `20`     | Max deliveries running in this processor at once                       |
-| `leaseMs`           | `30000`  | Lease duration; renewed every `leaseMs / 3` while work is in progress  |
-| `fanoutBatchSize`   | `100`    | Max events fanned out per poll                                         |
-| `pollingIntervalMs` | `5000`   | Poll interval; wakeup signals and completions trigger polls in between |
-| `wakeupEmitter`     | none     | Source of `wakeup` events, e.g. `createPgWakeupEmitter`                |
-| `wakeupThrottleMs`  | `100`    | Minimum time between wakeup-triggered polls                            |
-| `onDeliveryDead`    | none     | Hook run in the transaction that marks a delivery dead                 |
-| `logger`            | none     | `{ debug, info, warn, error }` (pino, console, ...)                    |
-| `telemetry`         | none     | `{ tracer, meter, attributes }`, OpenTelemetry-compatible              |
+| Option              | Default  | Description                                                                                                                                                   |
+| ------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `store`             | required | Storage backend, e.g. `createPgStore({ pool })`                                                                                                               |
+| `eventSchemas`      | required | Standard Schema per event type                                                                                                                                |
+| `handlerMap`        | required | Handlers per event type                                                                                                                                       |
+| `handlerDefaults`   | `{}`     | Default `retry` and `timeoutMs` for all handlers                                                                                                              |
+| `concurrency`       | `20`     | Max deliveries running in this processor at once                                                                                                              |
+| `leaseMs`           | `30000`  | Lease duration; renewed every `leaseMs / 3` while work is in progress                                                                                         |
+| `leaseRenewer`      | none     | Renew leases from a worker thread, e.g. `pgLeaseRenewer({ connectionString })`; see [Handlers that block the event loop](#handlers-that-block-the-event-loop) |
+| `fanoutBatchSize`   | `100`    | Max events fanned out per poll                                                                                                                                |
+| `pollingIntervalMs` | `5000`   | Poll interval; wakeup signals and completions trigger polls in between                                                                                        |
+| `wakeupEmitter`     | none     | Source of `wakeup` events, e.g. `createPgWakeupEmitter`                                                                                                       |
+| `wakeupThrottleMs`  | `100`    | Minimum time between wakeup-triggered polls                                                                                                                   |
+| `onDeliveryDead`    | none     | Hook run in the transaction that marks a delivery dead                                                                                                        |
+| `logger`            | none     | `{ debug, info, warn, error }` (pino, console, ...)                                                                                                           |
+| `telemetry`         | none     | `{ tracer, meter, attributes }`, OpenTelemetry-compatible                                                                                                     |
 
 ## PostgreSQL
 
@@ -464,7 +507,7 @@ Every adapter passes the same store test suite as the plain `pg` store, includin
 
 `createPgWakeupEmitter` uses a dedicated connection for `LISTEN`; pass the same `channel` you migrated with. If the connection drops, processors keep polling; attach an `error` listener to be told about it.
 
-**Connections:** completions and lease renewals are single short statements on the pool. Claims for handlers with limits run in a short transaction that takes a transaction-scoped advisory lock per limited handler, and marking a delivery dead runs in a transaction when `onDeliveryDead` is set. This works with PgBouncer in transaction mode, except for the `LISTEN` connection, which needs a direct (session-mode) connection.
+**Connections:** completions and lease renewals are single short statements on the pool (`pgLeaseRenewer` renews on a connection of its own instead). Claims for handlers with limits run in a short transaction that takes a transaction-scoped advisory lock per limited handler, and marking a delivery dead runs in a transaction when `onDeliveryDead` is set. This works with PgBouncer in transaction mode, except for the `LISTEN` connection, which needs a direct (session-mode) connection.
 
 **Retention:** completed and dead deliveries stay in the tables. Prune them on a schedule; deleting an event cascades to its deliveries:
 

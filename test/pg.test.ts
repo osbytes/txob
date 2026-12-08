@@ -6,10 +6,11 @@ import {
   createPgWakeupEmitter,
   getMigrationSql,
   migrate,
+  pgLeaseRenewer,
 } from "../src/pg/index.js";
-import { createOutbox } from "../src/index.js";
+import { createEventProcessor, createOutbox } from "../src/index.js";
 import { runStoreContract } from "./contract.js";
-import { schema } from "./helpers.js";
+import { busyWait, delay, schema, waitFor } from "./helpers.js";
 
 /**
  * Integration tests against a real Postgres. Skipped unless TXOB_TEST_PG_URL is set, e.g.
@@ -198,5 +199,86 @@ describe.skipIf(!connectionString)("postgres", () => {
       expect(sql).toContain('"we""ird"."p_events"');
       expect(sql).toContain("pg_notify('c''h'");
     });
+  });
+  describe("handlers that block the event loop past leaseMs", () => {
+    // Blocks for longer than the lease, then awaits like a database write would
+    const handler = async () => {
+      busyWait(2_500);
+      await delay(20);
+    };
+
+    const run = async (opts: { worker: boolean }) => {
+      const { pool, tablePrefix } = await createIsolated();
+      const eventSchemas = { E: schema<{ k: string }>() };
+      const store = createPgStore({ pool, tablePrefix });
+      const logs: unknown[] = [];
+      const processor = createEventProcessor({
+        store,
+        eventSchemas,
+        handlerMap: { E: { h: { handler, retry: { maxAttempts: 1 } } } },
+        leaseMs: 1_000,
+        pollingIntervalMs: 20,
+        leaseRenewer: opts.worker
+          ? pgLeaseRenewer({
+              connectionString,
+              tablePrefix,
+              // The source module (run with Node's type stripping); apps use the default,
+              // txob/pg/lease-renewer
+              module: new URL("../src/pg/lease-renewer.ts", import.meta.url),
+            })
+          : undefined,
+        logger: {
+          debug: (ctx: unknown, msg?: unknown) => logs.push(msg ?? ctx),
+          info: () => {},
+          warn: () => {},
+          error: (ctx: unknown, msg?: unknown) => logs.push(msg ?? ctx),
+        },
+      });
+      try {
+        processor.start();
+        if (opts.worker) {
+          await waitFor(() => logs.includes("lease renewer worker started"), {
+            timeoutMs: 10_000,
+          });
+        }
+        await createOutbox({ eventSchemas, store }).publish(pool, "E", {
+          k: "a",
+        });
+        const settled = async () =>
+          (
+            await pool.query(
+              `SELECT status, attempts, last_error FROM ${tablePrefix}deliveries WHERE status <> 'pending'`,
+            )
+          ).rows;
+        await waitFor(async () => (await settled()).length > 0, {
+          timeoutMs: 15_000,
+        });
+        await processor.stop();
+        return { rows: await settled(), logs };
+      } finally {
+        await pool.query(
+          `DROP TABLE ${tablePrefix}deliveries, ${tablePrefix}events, ${tablePrefix}rate_limit_claims; DROP FUNCTION ${tablePrefix}notify`,
+        );
+        await pool.end();
+      }
+    };
+
+    it("lose their lease with the main-thread renewal timer, and the dead delivery says why", async () => {
+      const { rows } = await run({ worker: false });
+      expect(rows).toMatchObject([{ status: "dead" }]);
+      expect(rows[0].last_error.message).toMatch(
+        /lease lost after the handler ran for \d+ms \(leaseMs: 1000\)/,
+      );
+    }, 30_000);
+
+    it("complete on their first attempt with the worker lease renewer", async () => {
+      const { rows, logs } = await run({ worker: true });
+      expect(rows).toMatchObject([
+        { status: "completed", attempts: 1, last_error: null },
+      ]);
+      expect(logs).not.toContain(
+        "lease renewer worker failed; renewing leases on the main thread",
+      );
+    }, 30_000);
   });
 });

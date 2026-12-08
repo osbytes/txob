@@ -2,6 +2,7 @@ import { throttle } from "throttle-debounce";
 import {
   ErrorUnprocessableEventHandler,
   TxOBError,
+  TxOBLeaseLostError,
   TxOBTimeoutError,
   TxOBValidationError,
 } from "./error.js";
@@ -20,6 +21,12 @@ import {
   type TxOBBoundPublish,
   type TxOBPublish,
 } from "./outbox.js";
+import {
+  leaseKey,
+  toLeaseRef,
+  WorkerLeaseRenewer,
+  type TxOBLeaseRenewerSpec,
+} from "./lease-renewer.js";
 import { sleep } from "./sleep.js";
 import {
   deliveryKey,
@@ -81,6 +88,16 @@ export type CreateEventProcessorOpts<
   concurrency?: number;
   /** Lease duration for claimed events and deliveries. Leases are renewed while work is in progress. Default: 30s. */
   leaseMs?: number;
+  /**
+   * Renew delivery leases from a worker thread instead of a timer on the main thread, so they
+   * stay renewed while a handler blocks the event loop (e.g. a long synchronous computation).
+   * The worker loads the given module and builds its own renewer, with its own connection to
+   * the store; see `TxOBLeaseRenewerSpec`. For Postgres use `pgLeaseRenewer` from `txob/pg`.
+   *
+   * Until the worker is ready, and if it fails or exits, leases are renewed on the main thread
+   * (and the failure is logged). Default: renew on the main thread.
+   */
+  leaseRenewer?: TxOBLeaseRenewerSpec;
   /** Maximum events fanned out per poll. Default: 100. */
   fanoutBatchSize?: number;
   /** Poll interval. Wakeup signals trigger polls in between. Default: 5s. */
@@ -128,13 +145,6 @@ export type TxOBEffectiveHandlerConfig = {
   timeoutMs: number | null;
 };
 
-class LeaseLostError extends Error {
-  constructor() {
-    super("delivery lease lost");
-    this.name = "LeaseLostError";
-  }
-}
-
 class ProcessorStoppingError extends Error {
   constructor() {
     super("processor stopping");
@@ -149,11 +159,15 @@ type ActiveDelivery = {
   leaseLost: boolean;
   /** When the lease runs out unless renewed (ms, local clock). */
   leaseExpiresAt: number;
+  /** When the attempt was claimed (ms, local clock). */
+  claimedAt: number;
 };
 
 /** One attempt: a delivery under a specific lease. */
-const activeKey = (delivery: TxOBDelivery) =>
-  `${deliveryKey(delivery)}|${delivery.lease_token}`;
+const activeKey = (delivery: TxOBDelivery) => leaseKey(delivery);
+
+/** Bound on remembered lease losses (see `EventProcessor.lostLeases`). */
+const maxLostLeases = 1_000;
 
 const maxPriority = 2 ** 31 - 1;
 
@@ -190,7 +204,7 @@ export class EventProcessor<
   > &
     Pick<
       CreateEventProcessorOpts<TEventSchemas, TTx>,
-      "logger" | "onDeliveryDead" | "wakeupEmitter"
+      "logger" | "onDeliveryDead" | "wakeupEmitter" | "leaseRenewer"
     >;
 
   private state: "stopped" | "started" | "stopping" = "stopped";
@@ -199,6 +213,13 @@ export class EventProcessor<
   private readonly active = new Map<string, ActiveDelivery>();
   private readonly timers = new Set<NodeJS.Timeout>();
   private heartbeat?: NodeJS.Timeout;
+  private renewer?: WorkerLeaseRenewer;
+  /**
+   * Why the last attempt of a delivery lost its lease, by delivery key. A lease-lost attempt
+   * usually can't record its error on the delivery (the next attempt holds the lease), so the
+   * next attempt in this processor uses it to explain a "max attempts exceeded".
+   */
+  private readonly lostLeases = new Map<string, TxOBSerializedError>();
   private throttledTick?: throttle<() => void>;
   private wakeupListener?: () => void;
   private ticking?: Promise<void>;
@@ -325,10 +346,8 @@ export class EventProcessor<
     this.abortController = new AbortController();
     const signal = this.abortController.signal;
 
-    this.heartbeat = setInterval(
-      () => void this.extendLeases(),
-      Math.max(this.opts.leaseMs / 3, 10),
-    );
+    this.startHeartbeat();
+    if (this.opts.leaseRenewer) this.startWorkerRenewer(this.opts.leaseRenewer);
 
     this.throttledTick = throttle(this.opts.wakeupThrottleMs, () =>
       this.requestTick(),
@@ -393,8 +412,10 @@ export class EventProcessor<
       clearTimeout(timer);
     }
 
-    clearInterval(this.heartbeat);
-    this.heartbeat = undefined;
+    this.stopHeartbeat();
+    const renewer = this.renewer;
+    this.renewer = undefined;
+    await renewer?.stop();
     this.drained = undefined;
     this.state = "stopped";
     this.opts.logger?.debug("processor stopped");
@@ -722,8 +743,16 @@ export class EventProcessor<
         controller: new AbortController(),
         leaseLost: false,
         leaseExpiresAt: claimedAt + this.opts.leaseMs,
+        claimedAt,
       };
       this.active.set(activeKey(delivery), active);
+      this.renewer?.add([
+        {
+          key: activeKey(delivery),
+          ref: toLeaseRef(delivery),
+          expiresAt: active.leaseExpiresAt,
+        },
+      ]);
       void this.runDelivery(active)
         .catch((error) => {
           // Not expected: executeDelivery records every outcome. The lease expires and the
@@ -735,6 +764,7 @@ export class EventProcessor<
         })
         .finally(() => {
           this.active.delete(activeKey(delivery));
+          this.renewer?.remove([activeKey(delivery)]);
           // Finishing frees capacity, and for a limited handler it can unblock queued work
           const limited =
             handler.concurrency !== undefined || handler.perKey !== undefined;
@@ -812,9 +842,14 @@ export class EventProcessor<
     let timer: NodeJS.Timeout | undefined;
     try {
       if (delivery.attempts > handler.maxAttempts) {
-        // Previous attempts lost their lease (e.g. the processor crashed mid-handler)
+        // Previous attempts lost their lease (e.g. the processor crashed mid-handler, or a
+        // handler blocked the event loop past leaseMs)
+        const lost = this.lostLeases.get(deliveryKey(delivery));
         throw new ErrorUnprocessableEventHandler(
-          new Error(`max attempts (${handler.maxAttempts}) exceeded`),
+          new Error(
+            `max attempts (${handler.maxAttempts}) exceeded` +
+              (lost ? `; last attempt: ${lost.name}: ${lost.message}` : ""),
+          ),
         );
       }
 
@@ -860,6 +895,9 @@ export class EventProcessor<
     } finally {
       clearTimeout(timer);
     }
+    // Apply what the worker renewer reported while the handler blocked the event loop (a lost
+    // lease) before deciding what to record
+    this.renewer?.sync();
 
     let outcome: (typeof TxOBTelemetryDeliveryOutcome)[keyof typeof TxOBTelemetryDeliveryOutcome];
     try {
@@ -868,6 +906,7 @@ export class EventProcessor<
         event,
         handlerError,
         logContext,
+        startedAt,
       );
     } catch (error) {
       // The lease will expire and the delivery will be retried
@@ -878,6 +917,9 @@ export class EventProcessor<
       );
     }
 
+    if (outcome !== TxOBTelemetryDeliveryOutcome.LeaseLost) {
+      this.lostLeases.delete(deliveryKey(delivery));
+    }
     this.recordDelivery(delivery, outcome, startedAt);
     setTelemetrySpanAttributes(span, {
       [TxOBTelemetryAttributeKey.DeliveryOutcome]: outcome,
@@ -890,16 +932,34 @@ export class EventProcessor<
     event: TxOBEventFromSchemas<TEventSchemas> | undefined,
     handlerError: unknown,
     logContext: Record<string, unknown>,
+    startedAt: number,
   ): Promise<
     (typeof TxOBTelemetryDeliveryOutcome)[keyof typeof TxOBTelemetryDeliveryOutcome]
   > {
     const { delivery, handler } = active;
 
     if (active.leaseLost) {
+      const handlerDurationMs = Date.now() - startedAt;
+      const leaseError = new TxOBLeaseLostError({
+        handlerDurationMs,
+        leaseMs: this.opts.leaseMs,
+      });
+      this.rememberLostLease(delivery, leaseError);
+      const dead = delivery.attempts >= handler.maxAttempts;
       this.opts.logger?.warn(
-        logContext,
+        { ...logContext, handlerDurationMs, leaseMs: this.opts.leaseMs },
         "delivery lease lost; result discarded",
       );
+      // Record why the attempt failed. Fenced by the lease token, so this only lands if no
+      // other attempt has claimed the delivery since (e.g. the lease expired while this
+      // processor's event loop was blocked); otherwise the next attempt owns the delivery.
+      const recorded = dead
+        ? await this.markDead(delivery, event, leaseError)
+        : await this.store.failDelivery(delivery, {
+            error: serializeError(leaseError),
+            run_after: new Date(),
+          });
+      if (recorded && dead) return TxOBTelemetryDeliveryOutcome.Dead;
       return TxOBTelemetryDeliveryOutcome.LeaseLost;
     }
 
@@ -933,27 +993,7 @@ export class EventProcessor<
     );
 
     if (dead) {
-      const onDeliveryDead = this.opts.onDeliveryDead;
-      const ok = await this.store.failDelivery(
-        delivery,
-        { error: serializeError(handlerError), run_after: null },
-        {
-          within: onDeliveryDead
-            ? (tx) =>
-                onDeliveryDead({
-                  event:
-                    event ??
-                    (delivery.event as TxOBEventFromSchemas<TEventSchemas>),
-                  handler: delivery.handler,
-                  attempts: delivery.attempts,
-                  error: handlerError,
-                  tx,
-                  publish: (type, data, opts) =>
-                    this.publish(tx, type, data, opts),
-                })
-            : undefined,
-        },
-      );
+      const ok = await this.markDead(delivery, event, handlerError);
       return ok
         ? TxOBTelemetryDeliveryOutcome.Dead
         : TxOBTelemetryDeliveryOutcome.LeaseLost;
@@ -985,6 +1025,47 @@ export class EventProcessor<
       : TxOBTelemetryDeliveryOutcome.LeaseLost;
   }
 
+  /** Marks the delivery dead (fenced by its lease), calling `onDeliveryDead` in the same transaction. */
+  private markDead(
+    delivery: TxOBDelivery,
+    event: TxOBEventFromSchemas<TEventSchemas> | undefined,
+    error: unknown,
+  ): Promise<boolean> {
+    const onDeliveryDead = this.opts.onDeliveryDead;
+    return this.store.failDelivery(
+      delivery,
+      { error: serializeError(error), run_after: null },
+      {
+        within: onDeliveryDead
+          ? (tx) =>
+              onDeliveryDead({
+                event:
+                  event ??
+                  (delivery.event as TxOBEventFromSchemas<TEventSchemas>),
+                handler: delivery.handler,
+                attempts: delivery.attempts,
+                error,
+                tx,
+                publish: (type, data, opts) =>
+                  this.publish(tx, type, data, opts),
+              })
+          : undefined,
+      },
+    );
+  }
+
+  private rememberLostLease(
+    delivery: TxOBDelivery,
+    error: TxOBLeaseLostError,
+  ): void {
+    const key = deliveryKey(delivery);
+    this.lostLeases.delete(key);
+    this.lostLeases.set(key, serializeError(error));
+    if (this.lostLeases.size > maxLostLeases) {
+      this.lostLeases.delete(this.lostLeases.keys().next().value!);
+    }
+  }
+
   /** Poll when a deferred or backed-off delivery becomes due instead of waiting for the next interval. */
   private scheduleTick(at: Date): void {
     if (this.state !== "started") return;
@@ -1003,12 +1084,84 @@ export class EventProcessor<
   }
 
   private loseLease(active: ActiveDelivery): void {
+    if (active.leaseLost) return;
     active.leaseLost = true;
-    active.controller.abort(new LeaseLostError());
+    const error = new TxOBLeaseLostError({
+      handlerDurationMs: Date.now() - active.claimedAt,
+      leaseMs: this.opts.leaseMs,
+    });
+    // Before the next attempt starts, which may be claimed right after this
+    this.rememberLostLease(active.delivery, error);
+    this.renewer?.remove([activeKey(active.delivery)]);
+    active.controller.abort(error);
     this.opts.logger?.warn(
       { eventId: active.delivery.event_id, handler: active.delivery.handler },
       "delivery lease lost",
     );
+  }
+
+  private startHeartbeat(): void {
+    if (this.heartbeat) return;
+    this.heartbeat = setInterval(
+      () => void this.extendLeases(),
+      Math.max(this.opts.leaseMs / 3, 10),
+    );
+  }
+
+  private stopHeartbeat(): void {
+    clearInterval(this.heartbeat);
+    this.heartbeat = undefined;
+  }
+
+  /**
+   * Hands lease renewal to a worker thread once it is ready. The main-thread heartbeat keeps
+   * renewing until then, and takes over again if the worker fails.
+   */
+  private startWorkerRenewer(spec: TxOBLeaseRenewerSpec): void {
+    const renewer: WorkerLeaseRenewer = new WorkerLeaseRenewer({
+      spec,
+      leaseMs: this.opts.leaseMs,
+      intervalMs: Math.max(this.opts.leaseMs / 3, 10),
+      logger: this.opts.logger,
+      onReady: () => {
+        if (this.renewer !== renewer) return;
+        // Leases claimed before the worker was ready, with their current expiry (the
+        // heartbeat may have renewed them since they were posted)
+        renewer.add(
+          [...this.active.values()]
+            .filter((a) => !a.leaseLost)
+            .map((a) => ({
+              key: activeKey(a.delivery),
+              ref: toLeaseRef(a.delivery),
+              expiresAt: a.leaseExpiresAt,
+            })),
+        );
+        this.stopHeartbeat();
+      },
+      onLost: (keys) => {
+        for (const key of keys) {
+          const active = this.active.get(key);
+          if (active) this.loseLease(active);
+        }
+      },
+      onRenewed: (keys, expiresAt) => {
+        for (const key of keys) {
+          const active = this.active.get(key);
+          if (active) active.leaseExpiresAt = expiresAt;
+        }
+      },
+      onFailed: (error) => {
+        if (this.renewer !== renewer) return;
+        this.renewer = undefined;
+        this.opts.logger?.error(
+          { error },
+          "lease renewer worker failed; renewing leases on the main thread",
+        );
+        if (this.state !== "stopped") this.startHeartbeat();
+      },
+    });
+    this.renewer = renewer;
+    void renewer.start();
   }
 
   private async extendLeases(): Promise<void> {
