@@ -30,7 +30,7 @@
     "type": "git",
     "url": "git+https://github.com/osbytes/txob.git"
   },
-  "version": "0.8.0",
+  "version": "0.8.1",
   "type": "module",
   "license": "MIT",
   "files": [
