@@ -243,7 +243,7 @@ importers:
         version: 0.29.7
       mongodb:
         specifier: ^7.0.0
-        version: 7.7.0
+        version: 7.8.0
       nodemon:
         specifier: ^3.0.2
         version: 3.1.14
@@ -276,7 +276,7 @@ importers:
         version: 10.9.2(@types/node@25.6.0)(typescript@6.0.3)
       typeorm:
         specifier: ^1.1.2
-        version: 1.1.2(ioredis@6.0.0(supports-color@5.5.0))(mongodb@7.7.0)(mysql2@3.24.4(@types/node@25.6.0))(pg@8.23.1)(redis@6.3.0)(supports-color@5.5.0)(ts-node@10.9.2(@types/node@25.6.0)(typescript@6.0.3))
+        version: 1.1.2(ioredis@6.0.0(supports-color@5.5.0))(mongodb@7.8.0)(mysql2@3.24.4(@types/node@25.6.0))(pg@8.23.1)(redis@6.3.0)(supports-color@5.5.0)(ts-node@10.9.2(@types/node@25.6.0)(typescript@6.0.3))
       typescript:
         specifier: ^6.0.3
         version: 6.0.3
@@ -2597,8 +2597,8 @@ packages:
     resolution: {integrity: sha512-ZoS07RoFqpKYQwAk59qmrx8+jJHNHU30UjlU96QktiGn1ltvDr+vCznLX5DiUBLEpMAHatHNWV1nM/74ul66kA==}
     engines: {node: '>=20.19.0'}
 
-  mongodb@7.7.0:
-    resolution: {integrity: sha512-XG1xXEqyouAV8GCb3PuRaujofeXKpAJAPvXYWZgHl6Dz4QHSJ1nRLl0+GpqaLTwKvC0RFE9truOur34RNFY1nw==}
+  mongodb@7.8.0:
+    resolution: {integrity: sha512-p2NKagbQ41+daACG/ZSvhTzeAo+DoEyWE9Cmpf/SyP3pTC43+X0mwKE/44PpKtCxp5wOxnXz+t2pXEZRSkt9Yg==}
     engines: {node: '>=20.19.0'}
     peerDependencies:
       '@aws-sdk/credential-providers': ^3.806.0
@@ -5820,7 +5820,7 @@ snapshots:
       '@types/whatwg-url': 13.0.0
       whatwg-url: 14.2.0
 
-  mongodb@7.7.0:
+  mongodb@7.8.0:
     dependencies:
       '@mongodb-js/saslprep': 1.6.1
       bson: 7.3.3
@@ -6535,7 +6535,7 @@ snapshots:
       for-each: 0.3.3
       is-typed-array: 1.1.12
 
-  typeorm@1.1.2(ioredis@6.0.0(supports-color@5.5.0))(mongodb@7.7.0)(mysql2@3.24.4(@types/node@25.6.0))(pg@8.23.1)(redis@6.3.0)(supports-color@5.5.0)(ts-node@10.9.2(@types/node@25.6.0)(typescript@6.0.3)):
+  typeorm@1.1.2(ioredis@6.0.0(supports-color@5.5.0))(mongodb@7.8.0)(mysql2@3.24.4(@types/node@25.6.0))(pg@8.23.1)(redis@6.3.0)(supports-color@5.5.0)(ts-node@10.9.2(@types/node@25.6.0)(typescript@6.0.3)):
     dependencies:
       '@sqltools/formatter': 1.2.5
       ansis: 4.4.0
@@ -6549,7 +6549,7 @@ snapshots:
       yargs: 18.2.0
     optionalDependencies:
       ioredis: 6.0.0(supports-color@5.5.0)
-      mongodb: 7.7.0
+      mongodb: 7.8.0
       mysql2: 3.24.4(@types/node@25.6.0)
       pg: 8.23.1
       redis: 6.3.0
